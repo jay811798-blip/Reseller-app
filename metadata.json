@@ -1,0 +1,6 @@
+{
+  "name": "Hotspot Voucher",
+  "description": "Wi-Fi Hotspot Voucher System for Admins and Resellers with local Room authentication.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

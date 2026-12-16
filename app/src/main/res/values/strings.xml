@@ -1,0 +1,31 @@
+<resources>
+    <string name="app_name">Hotspot Voucher</string>
+    <string name="system_title">Wi-Fi Hotspot Voucher System</string>
+    <string name="system_subtitle">Fast, reliable hotspot voucher distribution and network access control</string>
+    <string name="role_selection_prompt">Select your portal to continue</string>
+    <string name="admin_login">Admin Login</string>
+    <string name="admin_login_desc">Manage network settings, commissions, and reseller accounts</string>
+    <string name="reseller_login">Reseller Login</string>
+    <string name="reseller_login_desc">Access your reseller account and sell hotspot vouchers</string>
+    <string name="mobile_number_label">Mobile Number</string>
+    <string name="mobile_number_hint">e.g., 09171234567</string>
+    <string name="password_label">Password</string>
+    <string name="confirm_password_label">Confirm Password</string>
+    <string name="full_name_label">Full Name</string>
+    <string name="activation_code_label">Activation Code</string>
+    <string name="activation_code_hint">e.g., RES-7K9M</string>
+    <string name="login_button">Login</string>
+    <string name="login_as_admin_button">Login as Admin</string>
+    <string name="new_reseller_prompt">New Reseller?</string>
+    <string name="register_here">Register Here</string>
+    <string name="create_account_button">Create Account</string>
+    <string name="admin_default_helper">First time login? Use default number 09000000000 and password admin1234.</string>
+    <string name="logout_button">Logout</string>
+    <string name="change_admin_credentials">Change Admin Number &amp; Password</string>
+    <string name="activation_codes_title">Activation Codes</string>
+    <string name="generate_activation_code_button">Generate Activation Code</string>
+    <string name="copy_code_button">Copy Code</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_toggle_password">Toggle password visibility</string>
+    <string name="cd_hero_banner">Wi-Fi hotspot voucher system network illustration</string>
+</resources>

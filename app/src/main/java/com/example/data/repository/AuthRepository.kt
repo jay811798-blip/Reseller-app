@@ -1,0 +1,246 @@
+package com.example.data.repository
+
+import android.database.sqlite.SQLiteConstraintException
+import androidx.room.withTransaction
+import com.example.data.local.AppDatabase
+import com.example.data.local.entity.ActivationCodeEntity
+import com.example.data.local.entity.AdminEntity
+import com.example.data.local.entity.ResellerEntity
+import com.example.security.PasswordHasher
+import java.security.SecureRandom
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+sealed interface AuthResult<out T> {
+    data class Success<T>(val data: T) : AuthResult<T>
+    data class Error(val message: String) : AuthResult<Nothing>
+}
+
+class AuthRepository(
+    private val database: AppDatabase
+) {
+    private val adminDao = database.adminDao()
+    private val resellerDao = database.resellerDao()
+    private val activationCodeDao = database.activationCodeDao()
+    private val seedMutex = Mutex()
+    private val secureRandom = SecureRandom()
+
+    val adminFlow: Flow<AdminEntity?> = adminDao.observeAdmin()
+    val resellerCountFlow: Flow<Int> = resellerDao.observeResellerCount()
+    val activationCodesFlow: Flow<List<ActivationCodeEntity>> = activationCodeDao.observeAllCodes()
+
+    suspend fun ensureDefaultAdminSeeded() {
+        withContext(Dispatchers.IO) {
+            seedMutex.withLock {
+                if (adminDao.getAdmin() == null) {
+                    adminDao.insertIgnore(
+                        AdminEntity(
+                            id = 1,
+                            mobileNumber = DEFAULT_ADMIN_NUMBER,
+                            passwordHash = PasswordHasher.hash(DEFAULT_ADMIN_PASSWORD),
+                            isDefaultPassword = true,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun loginAdmin(mobileNumber: String, password: String): AuthResult<AdminEntity> =
+        withContext(Dispatchers.IO) {
+            ensureDefaultAdminSeeded()
+            val normalizedNumber = mobileNumber.trim()
+            if (normalizedNumber.isEmpty() || password.isEmpty()) {
+                return@withContext AuthResult.Error("Please enter both mobile number and password.")
+            }
+
+            val admin = adminDao.getAdmin()
+                ?: return@withContext AuthResult.Error("Admin account is not initialized.")
+
+            if (admin.mobileNumber != normalizedNumber || !PasswordHasher.verify(password, admin.passwordHash)) {
+                return@withContext AuthResult.Error("Invalid admin mobile number or password.")
+            }
+
+            AuthResult.Success(admin)
+        }
+
+    suspend fun updateAdminCredentials(
+        newMobileNumber: String,
+        newPassword: String
+    ): AuthResult<AdminEntity> = withContext(Dispatchers.IO) {
+        ensureDefaultAdminSeeded()
+        val normalizedNumber = newMobileNumber.trim()
+        if (!isValidMobileNumber(normalizedNumber)) {
+            return@withContext AuthResult.Error("Enter a valid mobile number (7 to 15 digits, e.g., 09171234567).")
+        }
+        if (newPassword.length < MIN_PASSWORD_LENGTH) {
+            return@withContext AuthResult.Error("Password must be at least $MIN_PASSWORD_LENGTH characters.")
+        }
+
+        val updated = AdminEntity(
+            id = 1,
+            mobileNumber = normalizedNumber,
+            passwordHash = PasswordHasher.hash(newPassword),
+            isDefaultPassword = false,
+            updatedAt = System.currentTimeMillis()
+        )
+        adminDao.updateAdmin(updated)
+        AuthResult.Success(updated)
+    }
+
+    suspend fun generateActivationCodes(
+        count: Int = 1,
+        presetCommissionRate: Double = 0.0
+    ): AuthResult<List<ActivationCodeEntity>> = withContext(Dispatchers.IO) {
+        if (count !in 1..10) {
+            return@withContext AuthResult.Error("Generate between 1 and 10 activation codes at a time.")
+        }
+        if (presetCommissionRate < 0.0 || presetCommissionRate > 100.0) {
+            return@withContext AuthResult.Error("Commission rate must be between 0% and 100%.")
+        }
+
+        val now = System.currentTimeMillis()
+        val generatedCodes = mutableListOf<ActivationCodeEntity>()
+        val usedCandidates = mutableSetOf<String>()
+
+        var attempts = 0
+        while (generatedCodes.size < count && attempts < count * 20) {
+            attempts++
+            val code = buildRandomActivationCode()
+            if (usedCandidates.contains(code)) continue
+            if (activationCodeDao.findByCode(code) != null) continue
+            usedCandidates.add(code)
+            generatedCodes.add(
+                ActivationCodeEntity(
+                    code = code,
+                    isUsed = false,
+                    presetCommissionRate = presetCommissionRate,
+                    createdAt = now
+                )
+            )
+        }
+
+        if (generatedCodes.size < count) {
+            return@withContext AuthResult.Error("Could not generate unique activation codes. Please try again.")
+        }
+
+        return@withContext try {
+            activationCodeDao.insertAll(generatedCodes)
+            AuthResult.Success(generatedCodes)
+        } catch (_: SQLiteConstraintException) {
+            AuthResult.Error("Failed to save generated activation codes. Please try again.")
+        }
+    }
+
+    suspend fun registerReseller(
+        fullName: String,
+        mobileNumber: String,
+        password: String,
+        activationCode: String
+    ): AuthResult<ResellerEntity> = withContext(Dispatchers.IO) {
+        val trimmedName = fullName.trim()
+        val normalizedNumber = mobileNumber.trim()
+        val normalizedCode = activationCode.trim().uppercase()
+
+        if (trimmedName.length < 2) {
+            return@withContext AuthResult.Error("Please enter your full name.")
+        }
+        if (!isValidMobileNumber(normalizedNumber)) {
+            return@withContext AuthResult.Error("Enter a valid mobile number (7 to 15 digits, e.g., 09171234567).")
+        }
+        if (password.length < MIN_PASSWORD_LENGTH) {
+            return@withContext AuthResult.Error("Password must be at least $MIN_PASSWORD_LENGTH characters.")
+        }
+        if (normalizedCode.isEmpty()) {
+            return@withContext AuthResult.Error(INVALID_ACTIVATION_CODE_MESSAGE)
+        }
+
+        return@withContext try {
+            database.withTransaction {
+                val codeEntity = activationCodeDao.findByCode(normalizedCode)
+                if (codeEntity == null || codeEntity.isUsed) {
+                    return@withTransaction AuthResult.Error(INVALID_ACTIVATION_CODE_MESSAGE)
+                }
+
+                val existing = resellerDao.findByMobileNumber(normalizedNumber)
+                if (existing != null) {
+                    return@withTransaction AuthResult.Error("This mobile number is already registered.")
+                }
+
+                val now = System.currentTimeMillis()
+                val reseller = ResellerEntity(
+                    fullName = trimmedName,
+                    mobileNumber = normalizedNumber,
+                    passwordHash = PasswordHasher.hash(password),
+                    commissionRate = codeEntity.presetCommissionRate,
+                    createdAt = now
+                )
+                val insertedId = resellerDao.insertReseller(reseller)
+
+                val markedCount = activationCodeDao.markAsUsedIfUnused(
+                    codeId = codeEntity.id,
+                    resellerId = insertedId,
+                    resellerName = trimmedName,
+                    mobileNumber = normalizedNumber,
+                    usedAt = now
+                )
+                if (markedCount != 1) {
+                    throw IllegalStateException("Activation code redemption conflict")
+                }
+
+                AuthResult.Success(reseller.copy(id = insertedId))
+            }
+        } catch (_: SQLiteConstraintException) {
+            AuthResult.Error("This mobile number is already registered.")
+        } catch (_: IllegalStateException) {
+            AuthResult.Error(INVALID_ACTIVATION_CODE_MESSAGE)
+        }
+    }
+
+    suspend fun loginReseller(mobileNumber: String, password: String): AuthResult<ResellerEntity> =
+        withContext(Dispatchers.IO) {
+            val normalizedNumber = mobileNumber.trim()
+            if (normalizedNumber.isEmpty() || password.isEmpty()) {
+                return@withContext AuthResult.Error("Please enter both mobile number and password.")
+            }
+
+            val reseller = resellerDao.findByMobileNumber(normalizedNumber)
+                ?: return@withContext AuthResult.Error("Invalid mobile number or password.")
+
+            if (!PasswordHasher.verify(password, reseller.passwordHash)) {
+                return@withContext AuthResult.Error("Invalid mobile number or password.")
+            }
+
+            AuthResult.Success(reseller)
+        }
+
+    fun observeReseller(resellerId: Long): Flow<ResellerEntity?> = resellerDao.observeById(resellerId)
+
+    private fun buildRandomActivationCode(): String {
+        val suffix = buildString(CODE_SUFFIX_LENGTH) {
+            repeat(CODE_SUFFIX_LENGTH) {
+                append(CODE_ALPHABET[secureRandom.nextInt(CODE_ALPHABET.length)])
+            }
+        }
+        return "$CODE_PREFIX$suffix"
+    }
+
+    companion object {
+        const val DEFAULT_ADMIN_NUMBER = "09000000000"
+        const val DEFAULT_ADMIN_PASSWORD = "admin1234"
+        const val MIN_PASSWORD_LENGTH = 4
+        const val INVALID_ACTIVATION_CODE_MESSAGE =
+            "Invalid or already used Activation Code. Please contact Admin."
+        private const val CODE_PREFIX = "RES-"
+        private const val CODE_SUFFIX_LENGTH = 4
+        private const val CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+
+        fun isValidMobileNumber(number: String): Boolean {
+            return number.length in 7..15 && number.all { it.isDigit() }
+        }
+    }
+}
