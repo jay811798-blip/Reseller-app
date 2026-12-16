@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
@@ -35,6 +36,10 @@ object StorageHelper {
         PNG("PNG Grid Image")
     }
 
+    private const val RECEIPT_MAX_WIDTH_PX = 600
+    private const val RECEIPT_MAX_HEIGHT_PX = 1200
+    private const val RECEIPT_JPEG_QUALITY = 60
+
     private const val GRID_COLUMNS = 4
     private const val GRID_ROWS_PER_PAGE = 10
     private const val CARDS_PER_PAGE = GRID_COLUMNS * GRID_ROWS_PER_PAGE
@@ -43,23 +48,152 @@ object StorageHelper {
     private const val PNG_PAGE_WIDTH_PX = 1240
     private const val PNG_PAGE_HEIGHT_PX = 1754
 
+    fun safeExistingFile(path: String?): File? {
+        if (path.isNullOrBlank()) return null
+        return runCatching {
+            File(path).takeIf { it.exists() && it.isFile && it.length() > 0L }
+        }.getOrNull()
+    }
+
     suspend fun copyPickedImageToInternalStorage(
         context: Context,
         sourceUri: Uri,
         subDirName: String,
         fileNamePrefix: String
     ): Result<String> = withContext(Dispatchers.IO) {
+        val targetDir = File(context.filesDir, subDirName).apply { mkdirs() }
+        val targetFile = File(targetDir, "${fileNamePrefix}_${System.currentTimeMillis()}.jpg")
+        var sampledBitmap: Bitmap? = null
+        var scaledBitmap: Bitmap? = null
         try {
-            val targetDir = File(context.filesDir, subDirName).apply { mkdirs() }
-            val targetFile = File(targetDir, "${fileNamePrefix}_${System.currentTimeMillis()}.jpg")
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             context.contentResolver.openInputStream(sourceUri)?.use { input ->
-                targetFile.outputStream().use { output ->
-                    input.copyTo(output)
-                }
+                BitmapFactory.decodeStream(input, null, bounds)
             } ?: return@withContext Result.failure(IOException("Unable to read selected image."))
+
+            val rawWidth = bounds.outWidth
+            val rawHeight = bounds.outHeight
+            if (rawWidth <= 0 || rawHeight <= 0) {
+                return@withContext Result.failure(IOException("Selected file is not a valid image."))
+            }
+
+            var inSampleSize = 1
+            while ((rawWidth / inSampleSize) > RECEIPT_MAX_WIDTH_PX * 2 ||
+                (rawHeight / inSampleSize) > RECEIPT_MAX_HEIGHT_PX * 2
+            ) {
+                inSampleSize *= 2
+            }
+
+            val decodeOpts = BitmapFactory.Options().apply {
+                this.inSampleSize = inSampleSize
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            sampledBitmap = context.contentResolver.openInputStream(sourceUri)?.use { input ->
+                BitmapFactory.decodeStream(input, null, decodeOpts)
+            } ?: return@withContext Result.failure(IOException("Unable to decode selected image."))
+
+            val widthScale = RECEIPT_MAX_WIDTH_PX.toFloat() / sampledBitmap.width.toFloat()
+            val heightScale = RECEIPT_MAX_HEIGHT_PX.toFloat() / sampledBitmap.height.toFloat()
+            val scale = minOf(1f, minOf(widthScale, heightScale))
+
+            val bitmapToSave = if (scale < 1f) {
+                val targetW = (sampledBitmap.width * scale).toInt().coerceAtLeast(1)
+                val targetH = (sampledBitmap.height * scale).toInt().coerceAtLeast(1)
+                scaledBitmap = Bitmap.createScaledBitmap(sampledBitmap, targetW, targetH, true)
+                scaledBitmap
+            } else {
+                sampledBitmap
+            }
+
+            FileOutputStream(targetFile).use { output ->
+                val ok = bitmapToSave.compress(Bitmap.CompressFormat.JPEG, RECEIPT_JPEG_QUALITY, output)
+                if (!ok) {
+                    throw IOException("Could not compress receipt image.")
+                }
+            }
             Result.success(targetFile.absolutePath)
-        } catch (e: Exception) {
-            Result.failure(e)
+        } catch (t: Throwable) {
+            runCatching { targetFile.delete() }
+            val message = if (t is OutOfMemoryError) {
+                "Selected image was too large. Try a smaller screenshot."
+            } else {
+                t.message ?: "Failed to process selected image."
+            }
+            Result.failure(IOException(message, t))
+        } finally {
+            if (scaledBitmap != null && scaledBitmap !== sampledBitmap) {
+                runCatching { scaledBitmap.recycle() }
+            }
+            runCatching { sampledBitmap?.recycle() }
+        }
+    }
+
+    suspend fun createSampleReceiptImage(context: Context): Result<String> = withContext(Dispatchers.IO) {
+        val targetDir = File(context.filesDir, "receipts").apply { mkdirs() }
+        val targetFile = File(targetDir, "sample_gcash_receipt_${System.currentTimeMillis()}.jpg")
+        val width = 420
+        val height = 560
+        var bitmap: Bitmap? = null
+        try {
+            bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.RGB_565)
+            val canvas = Canvas(bitmap)
+            canvas.drawColor(Color.rgb(241, 245, 249))
+
+            val headerPaint = Paint().apply {
+                color = Color.rgb(0, 125, 254)
+                style = Paint.Style.FILL
+            }
+            canvas.drawRect(0f, 0f, width.toFloat(), 110f, headerPaint)
+
+            val cardPaint = Paint().apply {
+                color = Color.WHITE
+                style = Paint.Style.FILL
+            }
+            canvas.drawRoundRect(RectF(24f, 80f, width - 24f, height - 30f), 18f, 18f, cardPaint)
+
+            val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                textSize = 24f
+                textAlign = Paint.Align.CENTER
+            }
+            canvas.drawText("GCash Sample Receipt", width / 2f, 52f, titlePaint)
+
+            val bodyBold = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(15, 23, 42)
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                textSize = 20f
+                textAlign = Paint.Align.CENTER
+            }
+            val bodyMuted = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(71, 85, 105)
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
+                textSize = 14f
+                textAlign = Paint.Align.CENTER
+            }
+            val stampPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(22, 163, 74)
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                textSize = 18f
+                textAlign = Paint.Align.CENTER
+            }
+
+            val timeText = SimpleDateFormat("MMM dd, yyyy HH:mm", Locale.US).format(Date())
+            canvas.drawText("Payment Confirmed", width / 2f, 160f, stampPaint)
+            canvas.drawText("Express Send (Sample)", width / 2f, 220f, bodyBold)
+            canvas.drawText("Date: $timeText", width / 2f, 275f, bodyMuted)
+            canvas.drawText("Ref: TEST-${System.currentTimeMillis() % 100000}", width / 2f, 310f, bodyMuted)
+            canvas.drawText("FOR QUICK TESTING ONLY", width / 2f, 420f, bodyBold)
+
+            FileOutputStream(targetFile).use { output ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, RECEIPT_JPEG_QUALITY, output)
+            }
+            Result.success(targetFile.absolutePath)
+        } catch (t: Throwable) {
+            runCatching { targetFile.delete() }
+            Result.failure(IOException("Failed to create sample receipt.", t))
+        } finally {
+            runCatching { bitmap?.recycle() }
         }
     }
 

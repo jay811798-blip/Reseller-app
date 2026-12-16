@@ -57,82 +57,92 @@ data class VoucherOrderEntity(
     val rejectedAt: Long? = null,
     val batchItemsJson: String = ""
 ) {
-    fun codesList(): List<String> =
+    fun codesList(): List<String> = runCatching {
         generatedCodes.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+    }.getOrDefault(emptyList())
 
     val safeRedeemedCount: Int
-        get() = redeemedCount.coerceIn(0, quantity)
+        get() = redeemedCount.coerceIn(0, quantity.coerceAtLeast(0))
 
     val remainingCount: Int
-        get() = (quantity - safeRedeemedCount).coerceAtLeast(0)
+        get() = (quantity.coerceAtLeast(0) - safeRedeemedCount).coerceAtLeast(0)
 
-    fun lineItems(): List<OrderLineItem> {
+    fun lineItems(): List<OrderLineItem> = runCatching {
         val parsed = decodeLineItems(batchItemsJson)
         if (parsed.isNotEmpty()) {
-            return parsed
+            return@runCatching parsed
         }
-        return listOf(
+        val safeQty = quantity.coerceAtLeast(0)
+        val safeTitle = promoTitle.ifBlank { "Ticket Promo" }
+        listOf(
             OrderLineItem(
                 promoId = promoId,
-                promoTitle = promoTitle,
-                promoDuration = extractDurationLabel(promoTitle),
-                mikrotikProfile = mikrotikProfile,
-                unitPrice = unitPrice,
-                quantity = quantity,
-                lineTotal = totalPrice,
-                discountAmount = discountAmount,
-                netAmountToPay = netAmountToPay,
+                promoTitle = safeTitle,
+                promoDuration = extractDurationLabel(safeTitle),
+                mikrotikProfile = mikrotikProfile.ifBlank { "default" },
+                unitPrice = safeDouble(unitPrice),
+                quantity = safeQty,
+                lineTotal = safeDouble(totalPrice),
+                discountAmount = safeDouble(discountAmount),
+                netAmountToPay = safeDouble(netAmountToPay),
                 generatedCodes = codesList(),
                 redeemedCount = safeRedeemedCount
             )
         )
-    }
+    }.getOrDefault(emptyList())
 
     fun isMultiItemBatch(): Boolean = lineItems().size > 1
 
-    fun itemizedSummaryText(): String {
+    fun itemizedSummaryText(): String = runCatching {
         val items = lineItems()
+        if (items.isEmpty()) return@runCatching "Total: ${quantity.coerceAtLeast(0)} pcs"
         val parts = items.joinToString(" + ") { item ->
-            val priceText = if (item.unitPrice % 1.0 == 0.0) {
-                "₱${item.unitPrice.toInt()}"
+            val price = safeDouble(item.unitPrice)
+            val priceText = if (price % 1.0 == 0.0) {
+                "₱${price.toInt()}"
             } else {
-                "₱${"%.2f".format(Locale.US, item.unitPrice)}"
+                "₱${"%.2f".format(Locale.US, price)}"
             }
             val duration = item.promoDuration.ifBlank { extractDurationLabel(item.promoTitle) }
-            "${item.quantity}x $priceText ($duration)"
+            "${item.quantity.coerceAtLeast(0)}x $priceText ($duration)"
         }
-        return "$parts • Total: $quantity pcs"
-    }
+        "$parts • Total: ${quantity.coerceAtLeast(0)} pcs"
+    }.getOrDefault("${promoTitle.ifBlank { "Ticket Order" }} • Total: ${quantity.coerceAtLeast(0)} pcs")
 
-    fun stubEntries(): List<VoucherStubEntry> {
+    fun stubEntries(): List<VoucherStubEntry> = runCatching {
         val items = lineItems()
         val perItemEntries = items.flatMap { item ->
-            item.generatedCodes.map { code ->
-                VoucherStubEntry(
-                    code = code,
-                    unitPrice = item.unitPrice,
-                    promoTitle = item.promoTitle,
-                    mikrotikProfile = item.mikrotikProfile
+            item.generatedCodes.mapNotNull { code ->
+                val clean = code.trim()
+                if (clean.isEmpty()) null
+                else VoucherStubEntry(
+                    code = clean,
+                    unitPrice = safeDouble(item.unitPrice),
+                    promoTitle = item.promoTitle.ifBlank { promoTitle.ifBlank { "Ticket Promo" } },
+                    mikrotikProfile = item.mikrotikProfile.ifBlank { mikrotikProfile.ifBlank { "default" } }
                 )
             }
         }
         if (perItemEntries.isNotEmpty()) {
-            return perItemEntries
+            return@runCatching perItemEntries
         }
-        return codesList().map { code ->
+        codesList().map { code ->
             VoucherStubEntry(
                 code = code,
-                unitPrice = unitPrice,
-                promoTitle = promoTitle,
-                mikrotikProfile = mikrotikProfile
+                unitPrice = safeDouble(unitPrice),
+                promoTitle = promoTitle.ifBlank { "Ticket Promo" },
+                mikrotikProfile = mikrotikProfile.ifBlank { "default" }
             )
         }
-    }
+    }.getOrDefault(emptyList())
 
     companion object {
         const val STATUS_PENDING = "PENDING"
         const val STATUS_APPROVED = "APPROVED"
         const val STATUS_REJECTED = "REJECTED"
+
+        private fun safeDouble(value: Double): Double =
+            if (value.isNaN() || value.isInfinite() || value < 0.0) 0.0 else value
 
         fun extractDurationLabel(formattedPromoTitle: String): String {
             val idx = formattedPromoTitle.indexOf(" - ")
@@ -153,12 +163,12 @@ data class VoucherOrderEntity(
                     put("promoTitle", item.promoTitle)
                     put("promoDuration", item.promoDuration)
                     put("mikrotikProfile", item.mikrotikProfile)
-                    put("unitPrice", item.unitPrice)
-                    put("quantity", item.quantity)
-                    put("lineTotal", item.lineTotal)
-                    put("discountAmount", item.discountAmount)
-                    put("netAmountToPay", item.netAmountToPay)
-                    put("redeemedCount", item.redeemedCount)
+                    put("unitPrice", safeDouble(item.unitPrice))
+                    put("quantity", item.quantity.coerceAtLeast(0))
+                    put("lineTotal", safeDouble(item.lineTotal))
+                    put("discountAmount", safeDouble(item.discountAmount))
+                    put("netAmountToPay", safeDouble(item.netAmountToPay))
+                    put("redeemedCount", item.redeemedCount.coerceAtLeast(0))
                     put("generatedCodes", codesArray)
                 }
                 array.put(obj)
@@ -166,19 +176,19 @@ data class VoucherOrderEntity(
             return array.toString()
         }
 
-        fun decodeLineItems(json: String): List<OrderLineItem> {
-            val trimmed = json.trim()
+        fun decodeLineItems(json: String?): List<OrderLineItem> {
+            val trimmed = json?.trim().orEmpty()
             if (trimmed.isEmpty()) return emptyList()
             return runCatching {
                 val array = JSONArray(trimmed)
                 buildList {
                     for (i in 0 until array.length()) {
-                        val obj = array.getJSONObject(i)
+                        val obj = array.optJSONObject(i) ?: continue
                         val codesArr = obj.optJSONArray("generatedCodes")
                         val codes = buildList {
                             if (codesArr != null) {
                                 for (j in 0 until codesArr.length()) {
-                                    val c = codesArr.optString(j).trim()
+                                    val c = codesArr.optString(j, "").trim()
                                     if (c.isNotEmpty()) add(c)
                                 }
                             }
@@ -189,13 +199,13 @@ data class VoucherOrderEntity(
                                 promoTitle = obj.optString("promoTitle", ""),
                                 promoDuration = obj.optString("promoDuration", ""),
                                 mikrotikProfile = obj.optString("mikrotikProfile", ""),
-                                unitPrice = obj.optDouble("unitPrice", 0.0),
-                                quantity = obj.optInt("quantity", 0),
-                                lineTotal = obj.optDouble("lineTotal", 0.0),
-                                discountAmount = obj.optDouble("discountAmount", 0.0),
-                                netAmountToPay = obj.optDouble("netAmountToPay", 0.0),
+                                unitPrice = safeDouble(obj.optDouble("unitPrice", 0.0)),
+                                quantity = obj.optInt("quantity", 0).coerceAtLeast(0),
+                                lineTotal = safeDouble(obj.optDouble("lineTotal", 0.0)),
+                                discountAmount = safeDouble(obj.optDouble("discountAmount", 0.0)),
+                                netAmountToPay = safeDouble(obj.optDouble("netAmountToPay", 0.0)),
                                 generatedCodes = codes,
-                                redeemedCount = obj.optInt("redeemedCount", 0)
+                                redeemedCount = obj.optInt("redeemedCount", 0).coerceAtLeast(0)
                             )
                         )
                     }

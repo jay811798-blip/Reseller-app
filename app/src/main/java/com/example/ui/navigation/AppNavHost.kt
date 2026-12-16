@@ -390,6 +390,9 @@ fun HotspotVoucherNavHost(
                 onAttachReceiptImage = { uri ->
                     dashboardViewModel.attachReceiptImage(context, uri)
                 },
+                onAttachSampleReceipt = {
+                    dashboardViewModel.attachSampleReceiptImage(context)
+                },
                 onClearReceiptImage = { dashboardViewModel.clearPendingReceiptImage() },
                 onSubmitBatchOrder = { items, onSuccess ->
                     dashboardViewModel.submitBatchPaymentOrder(

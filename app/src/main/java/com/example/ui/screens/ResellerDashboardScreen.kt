@@ -95,6 +95,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.R
 import com.example.data.local.entity.AdminSettingsEntity
 import com.example.data.local.entity.ResellerEntity
@@ -146,6 +147,7 @@ fun ResellerDashboardScreen(
     accountError: String?,
     accountSuccess: String?,
     onAttachReceiptImage: (android.net.Uri) -> Unit,
+    onAttachSampleReceipt: () -> Unit,
     onClearReceiptImage: () -> Unit,
     onSubmitBatchOrder: (
         items: List<CartItemRequest>,
@@ -295,6 +297,7 @@ fun ResellerDashboardScreen(
                         feedbackMessage = feedbackMessage,
                         feedbackIsError = feedbackIsError,
                         onAttachReceiptImage = onAttachReceiptImage,
+                        onAttachSampleReceipt = onAttachSampleReceipt,
                         onClearReceiptImage = onClearReceiptImage,
                         onSubmitBatchOrder = { items, clearCart ->
                             onSubmitBatchOrder(items) {
@@ -359,11 +362,13 @@ private fun OrderTicketsTab(
     feedbackMessage: String?,
     feedbackIsError: Boolean,
     onAttachReceiptImage: (android.net.Uri) -> Unit,
+    onAttachSampleReceipt: () -> Unit,
     onClearReceiptImage: () -> Unit,
     onSubmitBatchOrder: (items: List<CartItemRequest>, onSubmitted: () -> Unit) -> Unit,
     onCopyNumber: (String) -> Unit,
     onClearFeedback: () -> Unit
 ) {
+    val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
     val receiptPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -921,7 +926,9 @@ private fun OrderTicketsTab(
                     }
 
                     // Admin's GCash QR Code Image
-                    val qrFile = adminSettings.gcashQrImagePath?.let { File(it) }?.takeIf { it.exists() }
+                    val qrFile = remember(adminSettings.gcashQrImagePath) {
+                        StorageHelper.safeExistingFile(adminSettings.gcashQrImagePath)
+                    }
                     if (qrFile != null) {
                         Box(
                             contentAlignment = Alignment.Center,
@@ -932,7 +939,13 @@ private fun OrderTicketsTab(
                                 .padding(12.dp)
                         ) {
                             AsyncImage(
-                                model = qrFile,
+                                model = remember(qrFile.absolutePath) {
+                                    ImageRequest.Builder(context)
+                                        .data(qrFile)
+                                        .size(600)
+                                        .crossfade(true)
+                                        .build()
+                                },
                                 contentDescription = "Admin GCash QR Code",
                                 contentScale = ContentScale.Fit,
                                 modifier = Modifier
@@ -1016,7 +1029,9 @@ private fun OrderTicketsTab(
                     }
 
                     // Required GCash Receipt Screenshot Upload
-                    val receiptFile = pendingReceiptImagePath?.let { File(it) }?.takeIf { it.exists() }
+                    val receiptFile = remember(pendingReceiptImagePath) {
+                        StorageHelper.safeExistingFile(pendingReceiptImagePath)
+                    }
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
                             text = "Attach GCash Receipt *",
@@ -1030,6 +1045,7 @@ private fun OrderTicketsTab(
                                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                                 )
                             },
+                            enabled = !isBusy,
                             shape = MaterialTheme.shapes.medium,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1048,6 +1064,24 @@ private fun OrderTicketsTab(
                                     "Change Attached Receipt"
                                 }
                             )
+                        }
+
+                        FilledTonalButton(
+                            onClick = onAttachSampleReceipt,
+                            enabled = !isBusy,
+                            shape = MaterialTheme.shapes.medium,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .testTag("use_sample_receipt_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ReceiptLong,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Use Sample Receipt (For Quick Testing)")
                         }
 
                         if (receiptFile == null) {
@@ -1088,7 +1122,13 @@ private fun OrderTicketsTab(
                                         .padding(10.dp)
                                 ) {
                                     AsyncImage(
-                                        model = receiptFile,
+                                        model = remember(receiptFile.absolutePath) {
+                                            ImageRequest.Builder(context)
+                                                .data(receiptFile)
+                                                .size(300)
+                                                .crossfade(true)
+                                                .build()
+                                        },
                                         contentDescription = "Attached GCash receipt",
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier
@@ -1317,18 +1357,22 @@ private fun MyTicketsTab(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier.padding(18.dp)
                     ) {
+                        val lineItems = remember(order.id, order.batchItemsJson, order.promoTitle, order.quantity) {
+                            runCatching { order.lineItems() }.getOrDefault(emptyList())
+                        }
+                        val isBatch = lineItems.size > 1
+                        val formattedDate = remember(order.createdAt) {
+                            runCatching { dateFormatter.format(Date(order.createdAt)) }.getOrDefault("Recent")
+                        }
                         Row(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            val lineItems = remember(order.batchItemsJson, order.promoTitle, order.quantity) {
-                                order.lineItems()
-                            }
-                            val headerTitle = if (order.isMultiItemBatch()) {
+                            val headerTitle = if (isBatch) {
                                 "Order #${order.id} • Combined Batch (${lineItems.size} promos)"
                             } else {
-                                "Order #${order.id} • ${order.promoTitle}"
+                                "Order #${order.id} • ${order.promoTitle.ifBlank { "Ticket Promo" }}"
                             }
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
                                 Text(
@@ -1337,7 +1381,7 @@ private fun MyTicketsTab(
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
-                                    text = dateFormatter.format(Date(order.createdAt)) +
+                                    text = formattedDate +
                                         (order.originBarangay.takeIf { it.isNotBlank() }?.let { " • $it" } ?: ""),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1369,10 +1413,7 @@ private fun MyTicketsTab(
                             }
                         }
 
-                        val receiptFile = order.receiptImagePath?.let { File(it) }?.takeIf { it.exists() }
-                        val orderLines = remember(order.batchItemsJson, order.promoTitle, order.quantity) {
-                            order.lineItems()
-                        }
+                        // Decoupled summary: never load or decode receipt images inside My Tickets
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
                             shape = RoundedCornerShape(12.dp),
@@ -1382,8 +1423,8 @@ private fun MyTicketsTab(
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                                 modifier = Modifier.padding(12.dp)
                             ) {
-                                if (order.isMultiItemBatch()) {
-                                    orderLines.forEach { item ->
+                                if (isBatch) {
+                                    lineItems.forEach { item ->
                                         val priceText = if (item.unitPrice % 1.0 == 0.0) {
                                             "₱${item.unitPrice.toInt()}"
                                         } else {
@@ -1398,6 +1439,11 @@ private fun MyTicketsTab(
                                         )
                                     }
                                     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                                } else {
+                                    SummaryRow(
+                                        label = "Unit Price",
+                                        value = formatPeso(order.unitPrice)
+                                    )
                                 }
                                 SummaryRow(
                                     label = "Total Tickets",
@@ -1415,39 +1461,11 @@ private fun MyTicketsTab(
                                 } else {
                                     SummaryRow(
                                         label = "Payment Proof",
-                                        value = receiptFile?.name ?: "Receipt Attached"
-                                    )
-                                }
-                            }
-                        }
-
-                        if (receiptFile != null) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                AsyncImage(
-                                    model = receiptFile,
-                                    contentDescription = "Attached GCash receipt",
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "Attached GCash Receipt",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    Text(
-                                        text = receiptFile.name,
-                                        fontFamily = JetBrainsMonoFontFamily,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        value = if (!order.receiptImagePath.isNullOrBlank()) {
+                                            "Receipt Attached"
+                                        } else {
+                                            "Submitted"
+                                        }
                                     )
                                 }
                             }

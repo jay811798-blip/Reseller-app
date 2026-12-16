@@ -931,4 +931,65 @@ class ExampleRobolectricTest {
         assertTrue(testText.contains("THERMAL PRINTER TEST"))
         assertTrue(testText.contains("TEST-8899"))
     }
+
+    @Test
+    fun `receipt image is downscaled to max 600px jpeg sample receipt works and malformed orders never throw`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        // 1. Oversized 2400x3200 PNG receipt URI is downscaled to <= 600px wide & compressed
+        val oversizedFile = File(context.cacheDir, "oversized_gallery_photo.png")
+        val bigBitmap = android.graphics.Bitmap.createBitmap(2400, 3200, android.graphics.Bitmap.Config.ARGB_8888)
+        oversizedFile.outputStream().use { out ->
+            bigBitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
+        }
+        bigBitmap.recycle()
+
+        val compressedPath = StorageHelper.copyPickedImageToInternalStorage(
+            context = context,
+            sourceUri = android.net.Uri.fromFile(oversizedFile),
+            subDirName = "receipts",
+            fileNamePrefix = "receipt"
+        ).getOrThrow()
+
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(compressedPath, bounds)
+        assertTrue(bounds.outWidth in 1..600)
+        assertTrue(bounds.outHeight in 1..1200)
+
+        // 2. Quick sample receipt generator produces valid small JPEG
+        val samplePath = StorageHelper.createSampleReceiptImage(context).getOrThrow()
+        assertNotNull(StorageHelper.safeExistingFile(samplePath))
+        assertEquals(null, StorageHelper.safeExistingFile("/missing/revoked/receipt.jpg"))
+
+        // 3. Malformed JSON, negative quantity, NaN price, and missing receipt never crash parsing
+        val corruptedOrder = VoucherOrderEntity(
+            id = 99L,
+            resellerId = 1L,
+            resellerName = "Test",
+            resellerMobileNumber = "09170000000",
+            promoId = 1L,
+            promoTitle = "",
+            mikrotikProfile = "",
+            unitPrice = Double.NaN,
+            quantity = -3,
+            redeemedCount = 5,
+            totalPrice = Double.POSITIVE_INFINITY,
+            commissionPercent = 10.0,
+            discountAmount = -1.0,
+            netAmountToPay = Double.NaN,
+            gcashRefNumber = "",
+            receiptImagePath = "/nonexistent/revoked_uri.jpg",
+            status = VoucherOrderEntity.STATUS_APPROVED,
+            generatedCodes = "CODE1\n\nCODE2",
+            batchItemsJson = "{broken json [null, 123]"
+        )
+
+        assertEquals(0, corruptedOrder.safeRedeemedCount)
+        assertEquals(0, corruptedOrder.remainingCount)
+        assertEquals(2, corruptedOrder.codesList().size)
+        assertEquals(1, corruptedOrder.lineItems().size)
+        assertEquals(2, corruptedOrder.stubEntries().size)
+        assertTrue(corruptedOrder.itemizedSummaryText().contains("Total: 0 pcs"))
+        assertEquals(emptyList<com.example.data.local.entity.OrderLineItem>(), VoucherOrderEntity.decodeLineItems("[null, 42]"))
+    }
 }

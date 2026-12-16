@@ -89,6 +89,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -97,6 +98,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.R
 import com.example.data.local.entity.ActivationCodeEntity
 import com.example.data.local.entity.AdminSettingsEntity
@@ -118,6 +120,7 @@ import com.example.ui.theme.ErrorRedDark
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.PendingOrangeContainer
 import com.example.ui.theme.PendingOrangeContent
+import com.example.util.StorageHelper
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -1114,7 +1117,10 @@ private fun AdminOrderCard(
                 }
             }
 
-            val receiptFile = order.receiptImagePath?.let { File(it) }?.takeIf { it.exists() }
+            val context = LocalContext.current
+            val receiptFile = remember(order.receiptImagePath) {
+                StorageHelper.safeExistingFile(order.receiptImagePath)
+            }
             var showReceiptDialog by rememberSaveable(order.id) { mutableStateOf(false) }
             if (receiptFile != null) {
                 OutlinedCard(
@@ -1131,7 +1137,13 @@ private fun AdminOrderCard(
                         modifier = Modifier.padding(10.dp)
                     ) {
                         AsyncImage(
-                            model = receiptFile,
+                            model = remember(receiptFile.absolutePath) {
+                                ImageRequest.Builder(context)
+                                    .data(receiptFile)
+                                    .size(300)
+                                    .crossfade(true)
+                                    .build()
+                            },
                             contentDescription = "Uploaded GCash receipt",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier
@@ -1177,7 +1189,13 @@ private fun AdminOrderCard(
                     text = {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             AsyncImage(
-                                model = receiptFile,
+                                model = remember(receiptFile.absolutePath) {
+                                    ImageRequest.Builder(context)
+                                        .data(receiptFile)
+                                        .size(600)
+                                        .crossfade(true)
+                                        .build()
+                                },
                                 contentDescription = "Full GCash receipt screenshot",
                                 contentScale = ContentScale.Fit,
                                 modifier = Modifier

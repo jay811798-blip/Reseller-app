@@ -739,6 +739,31 @@ class DashboardViewModel(
         }
     }
 
+    fun attachSampleReceiptImage(context: Context) {
+        viewModelScope.launch {
+            val result = StorageHelper.createSampleReceiptImage(context)
+            result.fold(
+                onSuccess = { path ->
+                    _uiState.update {
+                        it.copy(
+                            pendingReceiptImagePath = path,
+                            resellerFeedbackMessage = "Sample test receipt attached.",
+                            resellerFeedbackIsError = false
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    _uiState.update {
+                        it.copy(
+                            resellerFeedbackMessage = error.message ?: "Failed to create sample receipt.",
+                            resellerFeedbackIsError = true
+                        )
+                    }
+                }
+            )
+        }
+    }
+
     fun clearPendingReceiptImage() {
         _uiState.update { it.copy(pendingReceiptImagePath = null) }
     }
