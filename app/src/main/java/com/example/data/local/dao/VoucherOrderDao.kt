@@ -12,20 +12,30 @@ interface VoucherOrderDao {
     @Query("SELECT * FROM voucher_orders WHERE resellerId = :resellerId ORDER BY createdAt DESC")
     fun observeOrdersForReseller(resellerId: Long): Flow<List<VoucherOrderEntity>>
 
+    @Query("SELECT * FROM voucher_orders WHERE barangayId = :barangayId ORDER BY createdAt DESC")
+    fun observeOrdersForBarangay(barangayId: Long): Flow<List<VoucherOrderEntity>>
+
     @Query("SELECT * FROM voucher_orders ORDER BY CASE WHEN status = 'PENDING' THEN 0 ELSE 1 END, createdAt DESC")
     fun observeAllOrders(): Flow<List<VoucherOrderEntity>>
 
     @Query("SELECT * FROM voucher_orders WHERE id = :orderId LIMIT 1")
     suspend fun getOrderById(orderId: Long): VoucherOrderEntity?
 
+    @Query("SELECT COUNT(*) FROM voucher_orders")
+    suspend fun getCount(): Int
+
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertOrder(order: VoucherOrderEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertAll(orders: List<VoucherOrderEntity>): List<Long>
 
     @Query(
         """
         UPDATE voucher_orders
         SET status = :newStatus,
             generatedCodes = :generatedCodes,
+            batchItemsJson = :batchItemsJson,
             mikrotikComment = :mikrotikComment,
             hotspotHeaderName = :hotspotHeaderName,
             approvedAt = :approvedAt
@@ -36,8 +46,31 @@ interface VoucherOrderDao {
         orderId: Long,
         newStatus: String,
         generatedCodes: String,
+        batchItemsJson: String,
         mikrotikComment: String,
         hotspotHeaderName: String,
         approvedAt: Long
     ): Int
+
+    @Query(
+        """
+        UPDATE voucher_orders
+        SET status = :newStatus,
+            rejectionReason = :reason,
+            rejectedAt = :rejectedAt
+        WHERE id = :orderId AND status = 'PENDING'
+        """
+    )
+    suspend fun rejectOrderIfPending(
+        orderId: Long,
+        newStatus: String,
+        reason: String?,
+        rejectedAt: Long
+    ): Int
+
+    @Query("UPDATE voucher_orders SET redeemedCount = :redeemedCount WHERE id = :orderId")
+    suspend fun updateRedeemedCount(orderId: Long, redeemedCount: Int): Int
+
+    @Query("DELETE FROM voucher_orders WHERE resellerId = :resellerId AND status = 'PENDING'")
+    suspend fun deletePendingOrdersForReseller(resellerId: Long): Int
 }

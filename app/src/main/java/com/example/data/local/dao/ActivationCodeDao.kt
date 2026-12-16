@@ -12,8 +12,14 @@ interface ActivationCodeDao {
     @Query("SELECT * FROM activation_codes ORDER BY isUsed ASC, createdAt DESC")
     fun observeAllCodes(): Flow<List<ActivationCodeEntity>>
 
+    @Query("SELECT * FROM activation_codes WHERE barangayId = :barangayId ORDER BY isUsed ASC, createdAt DESC")
+    fun observeCodesForBarangay(barangayId: Long): Flow<List<ActivationCodeEntity>>
+
     @Query("SELECT * FROM activation_codes WHERE code = :code LIMIT 1")
     suspend fun findByCode(code: String): ActivationCodeEntity?
+
+    @Query("SELECT COUNT(*) FROM activation_codes")
+    suspend fun getCount(): Int
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertAll(codes: List<ActivationCodeEntity>)

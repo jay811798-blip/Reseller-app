@@ -29,6 +29,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Bluetooth
+import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ConfirmationNumber
@@ -37,8 +39,8 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.HourglassEmpty
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Percent
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.QrCode2
-import androidx.compose.material.icons.rounded.Receipt
 import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Storefront
@@ -69,8 +71,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -90,6 +91,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -98,15 +100,23 @@ import com.example.data.local.entity.AdminSettingsEntity
 import com.example.data.local.entity.ResellerEntity
 import com.example.data.local.entity.TicketPromoEntity
 import com.example.data.local.entity.VoucherOrderEntity
+import com.example.data.repository.CartItemRequest
 import com.example.data.repository.VoucherRepository
 import com.example.ui.components.BannerType
+import com.example.ui.components.BluetoothThermalPrinterDialog
+import com.example.ui.components.PrintableSheetExportDialog
 import com.example.ui.components.StatusBanner
 import com.example.ui.components.VoucherStubCard
 import com.example.ui.theme.ApprovedGreenContainer
 import com.example.ui.theme.ApprovedGreenContent
+import com.example.ui.theme.ErrorContainerDark
+import com.example.ui.theme.ErrorRedDark
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.PendingOrangeContainer
 import com.example.ui.theme.PendingOrangeContent
+import com.example.util.BluetoothPrinterDevice
+import com.example.util.StorageHelper
+import com.example.util.ThermalPaperWidth
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -114,7 +124,8 @@ import java.util.Locale
 
 private enum class ResellerTab(val label: String) {
     ORDER_TICKETS("Order Tickets"),
-    MY_TICKETS("My Tickets")
+    MY_TICKETS("My Tickets"),
+    ACCOUNT("Account")
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -125,18 +136,40 @@ fun ResellerDashboardScreen(
     activePromos: List<TicketPromoEntity>,
     orders: List<VoucherOrderEntity>,
     pendingReceiptImagePath: String?,
+    selectedPrinterName: String?,
+    selectedPrinterAddress: String?,
+    thermalPaperWidth: ThermalPaperWidth,
+    isPrintingThermal: Boolean,
     isBusy: Boolean,
     feedbackMessage: String?,
     feedbackIsError: Boolean,
+    accountError: String?,
+    accountSuccess: String?,
     onAttachReceiptImage: (android.net.Uri) -> Unit,
     onClearReceiptImage: () -> Unit,
-    onSubmitPaymentOrder: (
-        promoId: Long,
-        quantity: Int,
-        gcashRefNumber: String,
+    onSubmitBatchOrder: (
+        items: List<CartItemRequest>,
         onSuccess: () -> Unit
     ) -> Unit,
-    onDownloadTicketFiles: (VoucherOrderEntity) -> Unit,
+    onExportPrintableSheet: (VoucherOrderEntity, StorageHelper.SheetExportFormat) -> Unit,
+    onSelectThermalPrinter: (BluetoothPrinterDevice) -> Unit,
+    onSelectPaperWidth: (ThermalPaperWidth) -> Unit,
+    onTestPrintThermal: (hotspotHeader: String, onResult: (String, Boolean) -> Unit) -> Unit,
+    onPrintOrderBluetooth: (VoucherOrderEntity, onResult: (String, Boolean) -> Unit) -> Unit,
+    onUpdateResellerInfo: (
+        resellerId: Long,
+        fullName: String,
+        mobileNumber: String,
+        onDone: () -> Unit
+    ) -> Unit,
+    onUpdateResellerPassword: (
+        resellerId: Long,
+        currentPassword: String,
+        newPassword: String,
+        confirmPassword: String,
+        onDone: () -> Unit
+    ) -> Unit,
+    onClearAccountMessages: () -> Unit,
     onNotifyInfo: (String) -> Unit,
     onClearFeedback: () -> Unit,
     onLogoutClick: () -> Unit,
@@ -223,6 +256,22 @@ fun ResellerDashboardScreen(
                     label = { Text(ResellerTab.MY_TICKETS.label) },
                     modifier = Modifier.testTag("reseller_tab_my_tickets")
                 )
+                NavigationBarItem(
+                    selected = selectedTab == ResellerTab.ACCOUNT,
+                    onClick = {
+                        selectedTab = ResellerTab.ACCOUNT
+                        onClearFeedback()
+                        onClearAccountMessages()
+                    },
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Person,
+                            contentDescription = null
+                        )
+                    },
+                    label = { Text(ResellerTab.ACCOUNT.label) },
+                    modifier = Modifier.testTag("reseller_tab_account")
+                )
             }
         },
         contentWindowInsets = WindowInsets.safeDrawing,
@@ -247,8 +296,9 @@ fun ResellerDashboardScreen(
                         feedbackIsError = feedbackIsError,
                         onAttachReceiptImage = onAttachReceiptImage,
                         onClearReceiptImage = onClearReceiptImage,
-                        onSubmitPaymentOrder = { promoId, quantity, ref ->
-                            onSubmitPaymentOrder(promoId, quantity, ref) {
+                        onSubmitBatchOrder = { items, clearCart ->
+                            onSubmitBatchOrder(items) {
+                                clearCart()
                                 selectedTab = ResellerTab.MY_TICKETS
                             }
                         },
@@ -261,10 +311,18 @@ fun ResellerDashboardScreen(
                 ResellerTab.MY_TICKETS -> {
                     MyTicketsTab(
                         orders = orders,
+                        selectedPrinterName = selectedPrinterName,
+                        selectedPrinterAddress = selectedPrinterAddress,
+                        thermalPaperWidth = thermalPaperWidth,
+                        isPrintingThermal = isPrintingThermal,
                         isBusy = isBusy,
                         feedbackMessage = feedbackMessage,
                         feedbackIsError = feedbackIsError,
-                        onDownloadTicketFiles = onDownloadTicketFiles,
+                        onExportPrintableSheet = onExportPrintableSheet,
+                        onSelectThermalPrinter = onSelectThermalPrinter,
+                        onSelectPaperWidth = onSelectPaperWidth,
+                        onTestPrintThermal = onTestPrintThermal,
+                        onPrintOrderBluetooth = onPrintOrderBluetooth,
                         onCopyAllCodes = { orderId ->
                             onNotifyInfo("Copied all voucher codes for Order #$orderId.")
                         },
@@ -272,6 +330,18 @@ fun ResellerDashboardScreen(
                             selectedTab = ResellerTab.ORDER_TICKETS
                             onClearFeedback()
                         }
+                    )
+                }
+                ResellerTab.ACCOUNT -> {
+                    ResellerAccountTab(
+                        reseller = reseller,
+                        isBusy = isBusy,
+                        accountError = accountError,
+                        accountSuccess = accountSuccess,
+                        onUpdateResellerInfo = onUpdateResellerInfo,
+                        onUpdateResellerPassword = onUpdateResellerPassword,
+                        onClearAccountMessages = onClearAccountMessages,
+                        onLogoutClick = onLogoutClick
                     )
                 }
             }
@@ -290,7 +360,7 @@ private fun OrderTicketsTab(
     feedbackIsError: Boolean,
     onAttachReceiptImage: (android.net.Uri) -> Unit,
     onClearReceiptImage: () -> Unit,
-    onSubmitPaymentOrder: (promoId: Long, quantity: Int, gcashRefNumber: String) -> Unit,
+    onSubmitBatchOrder: (items: List<CartItemRequest>, onSubmitted: () -> Unit) -> Unit,
     onCopyNumber: (String) -> Unit,
     onClearFeedback: () -> Unit
 ) {
@@ -303,28 +373,34 @@ private fun OrderTicketsTab(
         }
     }
 
-    var selectedPromoId by rememberSaveable { mutableLongStateOf(0L) }
-    var quantityText by rememberSaveable { mutableStateOf("10") }
+    val quantitiesByPromoId = remember { mutableStateMapOf<Long, Int>() }
     var showGcashSection by rememberSaveable { mutableStateOf(false) }
-    var gcashRefNumber by rememberSaveable { mutableStateOf("") }
 
     LaunchedEffect(activePromos) {
-        if (activePromos.isNotEmpty() && activePromos.none { it.id == selectedPromoId }) {
-            selectedPromoId = activePromos.first().id
-        }
+        val validIds = activePromos.map { it.id }.toSet()
+        val staleKeys = quantitiesByPromoId.keys.filter { it !in validIds }
+        staleKeys.forEach { quantitiesByPromoId.remove(it) }
     }
 
-    val selectedPromo = remember(activePromos, selectedPromoId) {
-        activePromos.firstOrNull { it.id == selectedPromoId } ?: activePromos.firstOrNull()
+    val selectedLines = activePromos.mapNotNull { promo ->
+        val qty = quantitiesByPromoId[promo.id] ?: 0
+        if (qty > 0) promo to qty else null
     }
-    val quantity = (quantityText.toIntOrNull() ?: 0).coerceIn(0, 500)
+    val totalQuantity = selectedLines.sumOf { it.second }
     val commissionPercent = reseller?.commissionRate ?: 0.0
-    val pricing = remember(selectedPromo, quantity, commissionPercent) {
-        VoucherRepository.calculatePricing(
-            unitPrice = selectedPromo?.price ?: 0.0,
-            quantity = quantity,
-            commissionPercent = commissionPercent
-        )
+    val pricing = VoucherRepository.calculateBatchPricing(
+        items = selectedLines.map { (promo, qty) -> promo.price to qty },
+        commissionPercent = commissionPercent
+    )
+
+    fun updatePromoQty(promoId: Long, nextQty: Int) {
+        val clamped = nextQty.coerceIn(0, 500)
+        if (clamped == 0) {
+            quantitiesByPromoId.remove(promoId)
+        } else {
+            quantitiesByPromoId[promoId] = clamped
+        }
+        onClearFeedback()
     }
 
     Column(
@@ -385,6 +461,15 @@ private fun OrderTicketsTab(
                             color = MaterialTheme.colorScheme.onSecondary.copy(alpha = 0.85f),
                             modifier = Modifier.testTag("reseller_dashboard_mobile")
                         )
+                        val origin = reseller?.originBarangay?.takeIf { it.isNotBlank() }
+                        if (origin != null) {
+                            Text(
+                                text = "Origin: $origin",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSecondary.copy(alpha = 0.9f),
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                 }
 
@@ -419,7 +504,7 @@ private fun OrderTicketsTab(
             testTag = "reseller_order_feedback_banner"
         )
 
-        // Ticket Selection & Quantity
+        // Multi-Item Quantity Stepper Cart
         ElevatedCard(
             shape = MaterialTheme.shapes.large,
             colors = CardDefaults.elevatedCardColors(
@@ -432,11 +517,45 @@ private fun OrderTicketsTab(
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 modifier = Modifier.padding(18.dp)
             ) {
-                Text(
-                    text = "1. Select Ticket Price / Promo",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = "1. Select Ticket Promos & Quantities",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        val assignedBarangay = reseller?.originBarangay?.takeIf { it.isNotBlank() }
+                        if (assignedBarangay != null) {
+                            Text(
+                                text = "Rates & profiles for $assignedBarangay",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                    if (totalQuantity > 0) {
+                        FilledTonalButton(
+                            onClick = {
+                                quantitiesByPromoId.clear()
+                                showGcashSection = false
+                                onClearFeedback()
+                            },
+                            enabled = !isBusy,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("clear_cart_button")
+                        ) {
+                            Text("Clear")
+                        }
+                    }
+                }
 
                 if (activePromos.isEmpty()) {
                     Surface(
@@ -452,144 +571,175 @@ private fun OrderTicketsTab(
                         )
                     }
                 } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         activePromos.forEach { promo ->
-                            val isSelected = selectedPromo?.id == promo.id
+                            val qty = quantitiesByPromoId[promo.id] ?: 0
+                            val hasQty = qty > 0
+                            val priceText = if (promo.price % 1.0 == 0.0) {
+                                "₱${promo.price.toInt()}"
+                            } else {
+                                "₱${"%.2f".format(Locale.US, promo.price)}"
+                            }
+                            val lineTotal = VoucherRepository.roundCurrency(promo.price * qty)
+
                             OutlinedCard(
-                                onClick = {
-                                    selectedPromoId = promo.id
-                                    onClearFeedback()
-                                },
                                 shape = RoundedCornerShape(14.dp),
                                 border = BorderStroke(
-                                    width = if (isSelected) 2.dp else 1.dp,
-                                    color = if (isSelected) {
+                                    width = if (hasQty) 2.dp else 1.dp,
+                                    color = if (hasQty) {
                                         MaterialTheme.colorScheme.primary
                                     } else {
-                                        MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+                                        MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
                                     }
                                 ),
                                 colors = CardDefaults.outlinedCardColors(
-                                    containerColor = if (isSelected) {
-                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                                    containerColor = if (hasQty) {
+                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
                                     } else {
                                         MaterialTheme.colorScheme.surface
                                     }
                                 ),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .minimumInteractiveComponentSize()
                                     .testTag("promo_option_${promo.id}")
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                                        .padding(14.dp)
                                 ) {
-                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Text(
-                                            text = VoucherRepository.formatPromoLabel(promo.price, promo.title),
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        Text(
-                                            text = "MikroTik Profile: ${promo.mikrotikProfile}",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(
+                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text(
+                                                text = "$priceText • ${promo.title}",
+                                                style = MaterialTheme.typography.titleMedium,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            Text(
+                                                text = "Profile: ${promo.mikrotikProfile}",
+                                                fontFamily = JetBrainsMonoFontFamily,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        if (hasQty) {
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.primary,
+                                                contentColor = MaterialTheme.colorScheme.onPrimary,
+                                                shape = RoundedCornerShape(50)
+                                            ) {
+                                                Text(
+                                                    text = formatPeso(lineTotal),
+                                                    fontFamily = JetBrainsMonoFontFamily,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                        }
                                     }
-                                    if (isSelected) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.CheckCircle,
-                                            contentDescription = "Selected",
-                                            tint = MaterialTheme.colorScheme.primary
-                                        )
+
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        // Stepper controls: - [qty] +
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            FilledTonalIconButton(
+                                                onClick = { updatePromoQty(promo.id, qty - 1) },
+                                                enabled = qty > 0 && !isBusy,
+                                                modifier = Modifier
+                                                    .minimumInteractiveComponentSize()
+                                                    .testTag("promo_qty_dec_${promo.id}")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Remove,
+                                                    contentDescription = "Decrease ${promo.title} quantity"
+                                                )
+                                            }
+
+                                            Text(
+                                                text = "$qty",
+                                                fontFamily = JetBrainsMonoFontFamily,
+                                                style = MaterialTheme.typography.titleMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                textAlign = TextAlign.Center,
+                                                modifier = Modifier
+                                                    .widthIn(min = 34.dp)
+                                                    .testTag("promo_qty_value_${promo.id}")
+                                            )
+
+                                            FilledTonalIconButton(
+                                                onClick = { updatePromoQty(promo.id, qty + 1) },
+                                                enabled = totalQuantity < 500 && !isBusy,
+                                                modifier = Modifier
+                                                    .minimumInteractiveComponentSize()
+                                                    .testTag("promo_qty_inc_${promo.id}")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Add,
+                                                    contentDescription = "Increase ${promo.title} quantity"
+                                                )
+                                            }
+                                        }
+
+                                        // Quick-add buttons: +5, +10
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            OutlinedButton(
+                                                onClick = { updatePromoQty(promo.id, qty + 5) },
+                                                enabled = totalQuantity + 5 <= 500 && !isBusy,
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier
+                                                    .minimumInteractiveComponentSize()
+                                                    .testTag("promo_qty_add5_${promo.id}")
+                                            ) {
+                                                Text(
+                                                    text = "+5",
+                                                    fontFamily = JetBrainsMonoFontFamily,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+
+                                            OutlinedButton(
+                                                onClick = { updatePromoQty(promo.id, qty + 10) },
+                                                enabled = totalQuantity + 10 <= 500 && !isBusy,
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier
+                                                    .minimumInteractiveComponentSize()
+                                                    .testTag("promo_qty_add10_${promo.id}")
+                                            ) {
+                                                Text(
+                                                    text = "+10",
+                                                    fontFamily = JetBrainsMonoFontFamily,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-
-                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
-
-                Text(
-                    text = "2. Enter Quantity",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    FilledTonalIconButton(
-                        onClick = {
-                            val next = (quantity - 1).coerceAtLeast(1)
-                            quantityText = next.toString()
-                            onClearFeedback()
-                        },
-                        enabled = quantity > 1 && !isBusy,
-                        modifier = Modifier
-                            .size(52.dp)
-                            .testTag("order_qty_decrease_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Remove,
-                            contentDescription = "Decrease quantity"
-                        )
-                    }
-
-                    OutlinedTextField(
-                        value = quantityText,
-                        onValueChange = { input ->
-                            val digits = input.filter { it.isDigit() }
-                            if (digits.length <= 3) {
-                                quantityText = digits
-                                onClearFeedback()
-                            }
-                        },
-                        singleLine = true,
-                        textStyle = TextStyle(
-                            fontFamily = JetBrainsMonoFontFamily,
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold,
-                            textAlign = TextAlign.Center
-                        ),
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Number,
-                            imeAction = ImeAction.Done
-                        ),
-                        shape = MaterialTheme.shapes.medium,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("order_qty_input")
-                    )
-
-                    FilledTonalIconButton(
-                        onClick = {
-                            val next = (quantity + 1).coerceAtMost(500)
-                            quantityText = next.toString()
-                            onClearFeedback()
-                        },
-                        enabled = quantity < 500 && !isBusy,
-                        modifier = Modifier
-                            .size(52.dp)
-                            .testTag("order_qty_increase_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Add,
-                            contentDescription = "Increase quantity"
-                        )
-                    }
-                }
             }
         }
 
-        // Live Auto-Computation Card
+        // Combined Order Summary Card
         ElevatedCard(
             shape = MaterialTheme.shapes.large,
             colors = CardDefaults.elevatedCardColors(
@@ -605,13 +755,44 @@ private fun OrderTicketsTab(
                 modifier = Modifier.padding(18.dp)
             ) {
                 Text(
-                    text = "Order Summary",
+                    text = "2. Combined Order Summary",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
 
+                if (selectedLines.isEmpty()) {
+                    Text(
+                        text = "Use the + / +5 / +10 buttons above to add one or more ticket promos.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        selectedLines.forEach { (promo, qty) ->
+                            val priceText = if (promo.price % 1.0 == 0.0) {
+                                "₱${promo.price.toInt()}"
+                            } else {
+                                "₱${"%.2f".format(Locale.US, promo.price)}"
+                            }
+                            val lineTotal = VoucherRepository.roundCurrency(promo.price * qty)
+                            SummaryRow(
+                                label = "${qty}x $priceText (${promo.title})",
+                                value = formatPeso(lineTotal),
+                                testTag = "summary_line_${promo.id}"
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                }
+
                 SummaryRow(
-                    label = "Total Price (${formatPeso(selectedPromo?.price ?: 0.0)} × $quantity)",
+                    label = "Total Tickets",
+                    value = "$totalQuantity pcs",
+                    testTag = "summary_total_tickets"
+                )
+
+                SummaryRow(
+                    label = "Gross Total",
                     value = formatPeso(pricing.totalPrice),
                     testTag = "summary_total_price"
                 )
@@ -623,6 +804,22 @@ private fun OrderTicketsTab(
                     testTag = "summary_discount"
                 )
 
+                if (totalQuantity > 500) {
+                    Surface(
+                        color = ErrorContainerDark.copy(alpha = 0.6f),
+                        contentColor = ErrorRedDark,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Maximum 500 tickets per combined order. Reduce quantities to continue.",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
 
                 Row(
@@ -631,9 +828,10 @@ private fun OrderTicketsTab(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "Net Amount to Pay (GCash)",
+                        text = "Combined Net Amount (GCash)",
                         style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f)
                     )
                     Text(
                         text = formatPeso(pricing.netAmountToPay),
@@ -653,7 +851,7 @@ private fun OrderTicketsTab(
                 showGcashSection = true
                 onClearFeedback()
             },
-            enabled = selectedPromo != null && quantity in 1..500 && !isBusy,
+            enabled = totalQuantity in 1..500 && !isBusy,
             shape = MaterialTheme.shapes.medium,
             modifier = Modifier
                 .fillMaxWidth()
@@ -666,12 +864,16 @@ private fun OrderTicketsTab(
             )
             Spacer(modifier = Modifier.width(8.dp))
             Text(
-                text = "Confirm Order & Show GCash QR",
+                text = if (totalQuantity > 0) {
+                    "Confirm Order ($totalQuantity pcs) & Show GCash QR"
+                } else {
+                    "Confirm Order & Show GCash QR"
+                },
                 style = MaterialTheme.typography.labelLarge
             )
         }
 
-        AnimatedVisibility(visible = showGcashSection) {
+        AnimatedVisibility(visible = showGcashSection && totalQuantity in 1..500) {
             ElevatedCard(
                 shape = MaterialTheme.shapes.large,
                 colors = CardDefaults.elevatedCardColors(
@@ -813,39 +1015,15 @@ private fun OrderTicketsTab(
                         }
                     }
 
-                    // GCash Reference Number Input (Required)
-                    OutlinedTextField(
-                        value = gcashRefNumber,
-                        onValueChange = {
-                            gcashRefNumber = it
-                            onClearFeedback()
-                        },
-                        label = { Text("GCash Reference Number *") },
-                        placeholder = { Text("e.g., 102938475612") },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Rounded.Receipt,
-                                contentDescription = null
-                            )
-                        },
-                        singleLine = true,
-                        textStyle = TextStyle(
-                            fontFamily = JetBrainsMonoFontFamily,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Medium
-                        ),
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Ascii,
-                            imeAction = ImeAction.Done
-                        ),
-                        shape = MaterialTheme.shapes.medium,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("gcash_reference_input")
-                    )
+                    // Required GCash Receipt Screenshot Upload
+                    val receiptFile = pendingReceiptImagePath?.let { File(it) }?.takeIf { it.exists() }
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "Attach GCash Receipt *",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
 
-                    // Optional Receipt Image Upload
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
                             onClick = {
                                 receiptPickerLauncher.launch(
@@ -864,43 +1042,90 @@ private fun OrderTicketsTab(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                if (pendingReceiptImagePath == null) {
-                                    "Attach GCash Receipt (Optional)"
+                                if (receiptFile == null) {
+                                    "Attach GCash Receipt *"
                                 } else {
                                     "Change Attached Receipt"
                                 }
                             )
                         }
 
-                        val receiptFile = pendingReceiptImagePath?.let { File(it) }?.takeIf { it.exists() }
-                        if (receiptFile != null) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                modifier = Modifier.fillMaxWidth()
+                        if (receiptFile == null) {
+                            Surface(
+                                color = PendingOrangeContainer.copy(alpha = 0.55f),
+                                contentColor = PendingOrangeContent,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("receipt_required_hint")
                             ) {
-                                AsyncImage(
-                                    model = receiptFile,
-                                    contentDescription = "Attached GCash receipt",
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .size(64.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                )
                                 Text(
-                                    text = "Receipt attached",
+                                    text = "Required: Attach your GCash receipt screenshot before submitting.",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.secondary,
-                                    modifier = Modifier.weight(1f)
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
                                 )
-                                IconButton(
-                                    onClick = onClearReceiptImage,
-                                    modifier = Modifier.minimumInteractiveComponentSize()
+                            }
+                        } else {
+                            OutlinedCard(
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(
+                                    width = 1.dp,
+                                    color = ApprovedGreenContent.copy(alpha = 0.45f)
+                                ),
+                                colors = CardDefaults.outlinedCardColors(
+                                    containerColor = ApprovedGreenContainer.copy(alpha = 0.35f)
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("attached_receipt_preview")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(10.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Close,
-                                        contentDescription = "Remove receipt"
+                                    AsyncImage(
+                                        model = receiptFile,
+                                        contentDescription = "Attached GCash receipt",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(64.dp)
+                                            .clip(RoundedCornerShape(10.dp))
                                     )
+                                    Column(
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text(
+                                            text = "Receipt Screenshot Attached",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = ApprovedGreenContent,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            text = receiptFile.name,
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.testTag("attached_receipt_filename")
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = onClearReceiptImage,
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("clear_receipt_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Remove receipt"
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -909,10 +1134,15 @@ private fun OrderTicketsTab(
                     // Submit Payment Confirmation Button
                     Button(
                         onClick = {
-                            val promo = selectedPromo ?: return@Button
-                            onSubmitPaymentOrder(promo.id, quantity, gcashRefNumber)
+                            val cartItems = selectedLines.map { (promo, qty) ->
+                                CartItemRequest(promoId = promo.id, quantity = qty)
+                            }
+                            onSubmitBatchOrder(cartItems) {
+                                quantitiesByPromoId.clear()
+                                showGcashSection = false
+                            }
                         },
-                        enabled = selectedPromo != null && quantity in 1..500 && !isBusy,
+                        enabled = totalQuantity in 1..500 && receiptFile != null && !isBusy,
                         shape = MaterialTheme.shapes.medium,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -941,15 +1171,58 @@ private fun OrderTicketsTab(
 @Composable
 private fun MyTicketsTab(
     orders: List<VoucherOrderEntity>,
+    selectedPrinterName: String?,
+    selectedPrinterAddress: String?,
+    thermalPaperWidth: ThermalPaperWidth,
+    isPrintingThermal: Boolean,
     isBusy: Boolean,
     feedbackMessage: String?,
     feedbackIsError: Boolean,
-    onDownloadTicketFiles: (VoucherOrderEntity) -> Unit,
+    onExportPrintableSheet: (VoucherOrderEntity, StorageHelper.SheetExportFormat) -> Unit,
+    onSelectThermalPrinter: (BluetoothPrinterDevice) -> Unit,
+    onSelectPaperWidth: (ThermalPaperWidth) -> Unit,
+    onTestPrintThermal: (hotspotHeader: String, onResult: (String, Boolean) -> Unit) -> Unit,
+    onPrintOrderBluetooth: (VoucherOrderEntity, onResult: (String, Boolean) -> Unit) -> Unit,
     onCopyAllCodes: (Long) -> Unit,
     onGoToOrderTickets: () -> Unit
 ) {
     val clipboardManager = LocalClipboardManager.current
     val dateFormatter = remember { SimpleDateFormat("MMM d, yyyy • hh:mm a", Locale.getDefault()) }
+    var sheetExportOrder by remember { mutableStateOf<VoucherOrderEntity?>(null) }
+    var thermalPrintOrder by remember { mutableStateOf<VoucherOrderEntity?>(null) }
+
+    sheetExportOrder?.let { targetOrder ->
+        PrintableSheetExportDialog(
+            order = targetOrder,
+            isBusy = isBusy,
+            onExportPdf = {
+                sheetExportOrder = null
+                onExportPrintableSheet(targetOrder, StorageHelper.SheetExportFormat.PDF)
+            },
+            onExportPng = {
+                sheetExportOrder = null
+                onExportPrintableSheet(targetOrder, StorageHelper.SheetExportFormat.PNG)
+            },
+            onDismiss = { sheetExportOrder = null }
+        )
+    }
+
+    thermalPrintOrder?.let { targetOrder ->
+        BluetoothThermalPrinterDialog(
+            order = targetOrder,
+            selectedPrinterAddress = selectedPrinterAddress,
+            selectedPrinterName = selectedPrinterName,
+            paperWidth = thermalPaperWidth,
+            isPrinting = isPrintingThermal,
+            onSelectPrinter = onSelectThermalPrinter,
+            onSelectPaperWidth = onSelectPaperWidth,
+            onTestPrint = onTestPrintThermal,
+            onPrintOrder = { onResult ->
+                onPrintOrderBluetooth(targetOrder, onResult)
+            },
+            onDismiss = { thermalPrintOrder = null }
+        )
+    }
 
     LazyColumn(
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -1012,7 +1285,23 @@ private fun MyTicketsTab(
         } else {
             items(orders, key = { it.id }) { order ->
                 val isApproved = order.status == VoucherOrderEntity.STATUS_APPROVED
+                val isRejected = order.status == VoucherOrderEntity.STATUS_REJECTED
                 val codes = order.codesList()
+                val badgeBg = when {
+                    isApproved -> ApprovedGreenContainer
+                    isRejected -> ErrorContainerDark
+                    else -> PendingOrangeContainer
+                }
+                val badgeFg = when {
+                    isApproved -> ApprovedGreenContent
+                    isRejected -> ErrorRedDark
+                    else -> PendingOrangeContent
+                }
+                val badgeIcon = when {
+                    isApproved -> Icons.Rounded.CheckCircle
+                    isRejected -> Icons.Rounded.Cancel
+                    else -> Icons.Rounded.HourglassEmpty
+                }
 
                 ElevatedCard(
                     shape = MaterialTheme.shapes.large,
@@ -1033,22 +1322,31 @@ private fun MyTicketsTab(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            val lineItems = remember(order.batchItemsJson, order.promoTitle, order.quantity) {
+                                order.lineItems()
+                            }
+                            val headerTitle = if (order.isMultiItemBatch()) {
+                                "Order #${order.id} • Combined Batch (${lineItems.size} promos)"
+                            } else {
+                                "Order #${order.id} • ${order.promoTitle}"
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Order #${order.id} • ${order.promoTitle}",
+                                    text = headerTitle,
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
-                                    text = dateFormatter.format(Date(order.createdAt)),
+                                    text = dateFormatter.format(Date(order.createdAt)) +
+                                        (order.originBarangay.takeIf { it.isNotBlank() }?.let { " • $it" } ?: ""),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
 
                             Surface(
-                                color = if (isApproved) ApprovedGreenContainer else PendingOrangeContainer,
-                                contentColor = if (isApproved) ApprovedGreenContent else PendingOrangeContent,
+                                color = badgeBg,
+                                contentColor = badgeFg,
                                 shape = RoundedCornerShape(50),
                                 modifier = Modifier.testTag("order_status_badge_${order.id}")
                             ) {
@@ -1058,11 +1356,7 @@ private fun MyTicketsTab(
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                                 ) {
                                     Icon(
-                                        imageVector = if (isApproved) {
-                                            Icons.Rounded.CheckCircle
-                                        } else {
-                                            Icons.Rounded.HourglassEmpty
-                                        },
+                                        imageVector = badgeIcon,
                                         contentDescription = null,
                                         modifier = Modifier.size(14.dp)
                                     )
@@ -1075,6 +1369,10 @@ private fun MyTicketsTab(
                             }
                         }
 
+                        val receiptFile = order.receiptImagePath?.let { File(it) }?.takeIf { it.exists() }
+                        val orderLines = remember(order.batchItemsJson, order.promoTitle, order.quantity) {
+                            order.lineItems()
+                        }
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
                             shape = RoundedCornerShape(12.dp),
@@ -1084,22 +1382,92 @@ private fun MyTicketsTab(
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                                 modifier = Modifier.padding(12.dp)
                             ) {
+                                if (order.isMultiItemBatch()) {
+                                    orderLines.forEach { item ->
+                                        val priceText = if (item.unitPrice % 1.0 == 0.0) {
+                                            "₱${item.unitPrice.toInt()}"
+                                        } else {
+                                            "₱${"%.2f".format(Locale.US, item.unitPrice)}"
+                                        }
+                                        val duration = item.promoDuration.ifBlank {
+                                            VoucherOrderEntity.extractDurationLabel(item.promoTitle)
+                                        }
+                                        SummaryRow(
+                                            label = "${item.quantity}x $priceText ($duration)",
+                                            value = formatPeso(item.lineTotal)
+                                        )
+                                    }
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                                }
                                 SummaryRow(
-                                    label = "Quantity",
-                                    value = "${order.quantity} tickets"
+                                    label = "Total Tickets",
+                                    value = "${order.quantity} pcs"
                                 )
                                 SummaryRow(
                                     label = "Net Amount Paid",
                                     value = formatPeso(order.netAmountToPay)
                                 )
-                                SummaryRow(
-                                    label = "GCash Ref #",
-                                    value = order.gcashRefNumber
-                                )
+                                if (order.gcashRefNumber.isNotBlank()) {
+                                    SummaryRow(
+                                        label = "GCash Ref #",
+                                        value = order.gcashRefNumber
+                                    )
+                                } else {
+                                    SummaryRow(
+                                        label = "Payment Proof",
+                                        value = receiptFile?.name ?: "Receipt Attached"
+                                    )
+                                }
                             }
                         }
 
-                        if (!isApproved) {
+                        if (receiptFile != null) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                AsyncImage(
+                                    model = receiptFile,
+                                    contentDescription = "Attached GCash receipt",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Attached GCash Receipt",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = receiptFile.name,
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+
+                        if (isRejected) {
+                            Surface(
+                                color = ErrorContainerDark.copy(alpha = 0.75f),
+                                contentColor = ErrorRedDark,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = order.rejectionReason?.takeIf { it.isNotBlank() } ?: "Rejected by Admin",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                                )
+                            }
+                        } else if (!isApproved) {
                             Surface(
                                 color = PendingOrangeContainer.copy(alpha = 0.65f),
                                 contentColor = PendingOrangeContent,
@@ -1117,19 +1485,21 @@ private fun MyTicketsTab(
                             val headerName = order.hotspotHeaderName.ifBlank {
                                 AdminSettingsEntity.DEFAULT_HOTSPOT_HEADER
                             }
-                            val priceLabel = "PHP ${"%.2f".format(Locale.US, order.unitPrice)}"
+                            val stubEntries = remember(order.batchItemsJson, order.generatedCodes, order.unitPrice) {
+                                order.stubEntries()
+                            }
                             val commentLabel = order.mikrotikComment.ifBlank { "vc-${order.id}" }
                             var showAllStubs by rememberSaveable(order.id) { mutableStateOf(false) }
                             val previewLimit = 4
-                            val visibleCodes = if (showAllStubs || codes.size <= previewLimit) {
-                                codes
+                            val visibleEntries = if (showAllStubs || stubEntries.size <= previewLimit) {
+                                stubEntries
                             } else {
-                                codes.take(previewLimit)
+                                stubEntries.take(previewLimit)
                             }
 
                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Text(
-                                    text = "Voucher Stubs (${codes.size})",
+                                    text = "Voucher Stubs (${stubEntries.size})",
                                     style = MaterialTheme.typography.labelLarge,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -1138,11 +1508,12 @@ private fun MyTicketsTab(
                                     verticalArrangement = Arrangement.spacedBy(8.dp),
                                     modifier = Modifier.testTag("voucher_stubs_preview_${order.id}")
                                 ) {
-                                    visibleCodes.forEachIndexed { idx, code ->
+                                    visibleEntries.forEachIndexed { idx, entry ->
+                                        val stubPriceLabel = "PHP ${"%.2f".format(Locale.US, entry.unitPrice)}"
                                         VoucherStubCard(
                                             hotspotHeaderName = headerName,
-                                            priceLabel = priceLabel,
-                                            voucherCode = code,
+                                            priceLabel = stubPriceLabel,
+                                            voucherCode = entry.code,
                                             mikrotikComment = commentLabel,
                                             indexNumber = idx + 1,
                                             modifier = Modifier.testTag("voucher_stub_${order.id}_${idx + 1}")
@@ -1150,7 +1521,7 @@ private fun MyTicketsTab(
                                     }
                                 }
 
-                                if (codes.size > previewLimit) {
+                                if (stubEntries.size > previewLimit) {
                                     FilledTonalButton(
                                         onClick = { showAllStubs = !showAllStubs },
                                         shape = MaterialTheme.shapes.small,
@@ -1160,14 +1531,14 @@ private fun MyTicketsTab(
                                             if (showAllStubs) {
                                                 "Show Fewer Stubs"
                                             } else {
-                                                "Show All ${codes.size} Voucher Stubs"
+                                                "Show All ${stubEntries.size} Voucher Stubs"
                                             }
                                         )
                                     }
                                 }
 
                                 Button(
-                                    onClick = { onDownloadTicketFiles(order) },
+                                    onClick = { sheetExportOrder = order },
                                     enabled = !isBusy,
                                     shape = MaterialTheme.shapes.medium,
                                     modifier = Modifier
@@ -1181,8 +1552,35 @@ private fun MyTicketsTab(
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
-                                        text = "Download Ticket File",
+                                        text = "Download / Save Printable Sheet",
                                         style = MaterialTheme.typography.labelLarge
+                                    )
+                                }
+
+                                OutlinedButton(
+                                    onClick = { thermalPrintOrder = order },
+                                    enabled = !isBusy && !isPrintingThermal,
+                                    shape = MaterialTheme.shapes.medium,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(50.dp)
+                                        .testTag("bluetooth_print_button_${order.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Bluetooth,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = if (!selectedPrinterName.isNullOrBlank()) {
+                                            "Print via Bluetooth ($selectedPrinterName • ${thermalPaperWidth.shortLabel})"
+                                        } else {
+                                            "Print via Bluetooth Mini Printer"
+                                        },
+                                        style = MaterialTheme.typography.labelLarge,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
 

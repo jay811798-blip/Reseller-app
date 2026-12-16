@@ -10,6 +10,7 @@ data class AdminSettingsEntity(
     val gcashNumber: String = "",
     val gcashQrImagePath: String? = null,
     val defaultPromosSeeded: Boolean = false,
+    val sampleBarangaysSeeded: Boolean = false,
     val mikrotikIp: String = DEFAULT_MIKROTIK_IP,
     val mikrotikUsername: String = DEFAULT_MIKROTIK_USERNAME,
     val mikrotikPassword: String = "",

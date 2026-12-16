@@ -25,12 +25,16 @@ class AuthRepository(
     private val adminDao = database.adminDao()
     private val resellerDao = database.resellerDao()
     private val activationCodeDao = database.activationCodeDao()
+    private val barangayDao = database.barangayDao()
     private val seedMutex = Mutex()
     private val secureRandom = SecureRandom()
 
     val adminFlow: Flow<AdminEntity?> = adminDao.observeAdmin()
     val resellerCountFlow: Flow<Int> = resellerDao.observeResellerCount()
     val activationCodesFlow: Flow<List<ActivationCodeEntity>> = activationCodeDao.observeAllCodes()
+
+    fun observeActivationCodesForBarangay(barangayId: Long): Flow<List<ActivationCodeEntity>> =
+        activationCodeDao.observeCodesForBarangay(barangayId)
 
     suspend fun ensureDefaultAdminSeeded() {
         withContext(Dispatchers.IO) {
@@ -94,7 +98,10 @@ class AuthRepository(
 
     suspend fun generateActivationCodes(
         count: Int = 1,
-        presetCommissionRate: Double = 0.0
+        presetCommissionRate: Double = 0.0,
+        barangayId: Long? = null,
+        originBarangay: String = "",
+        createdBy: String = "Admin"
     ): AuthResult<List<ActivationCodeEntity>> = withContext(Dispatchers.IO) {
         if (count !in 1..10) {
             return@withContext AuthResult.Error("Generate between 1 and 10 activation codes at a time.")
@@ -102,6 +109,13 @@ class AuthRepository(
         if (presetCommissionRate < 0.0 || presetCommissionRate > 100.0) {
             return@withContext AuthResult.Error("Commission rate must be between 0% and 100%.")
         }
+
+        val resolvedOrigin = if (barangayId != null && originBarangay.isBlank()) {
+            barangayDao.getBarangayById(barangayId)?.originLabel.orEmpty()
+        } else {
+            originBarangay.trim()
+        }
+        val resolvedCreator = createdBy.trim().ifBlank { "Admin" }
 
         val now = System.currentTimeMillis()
         val generatedCodes = mutableListOf<ActivationCodeEntity>()
@@ -119,6 +133,9 @@ class AuthRepository(
                     code = code,
                     isUsed = false,
                     presetCommissionRate = presetCommissionRate,
+                    barangayId = barangayId,
+                    originBarangay = resolvedOrigin,
+                    createdBy = resolvedCreator,
                     createdAt = now
                 )
             )
@@ -177,6 +194,8 @@ class AuthRepository(
                     mobileNumber = normalizedNumber,
                     passwordHash = PasswordHasher.hash(password),
                     commissionRate = codeEntity.presetCommissionRate,
+                    barangayId = codeEntity.barangayId,
+                    originBarangay = codeEntity.originBarangay,
                     createdAt = now
                 )
                 val insertedId = resellerDao.insertReseller(reseller)
@@ -201,6 +220,52 @@ class AuthRepository(
         }
     }
 
+    suspend fun createResellerForBarangay(
+        fullName: String,
+        mobileNumber: String,
+        password: String,
+        commissionRate: Double,
+        barangayId: Long
+    ): AuthResult<ResellerEntity> = withContext(Dispatchers.IO) {
+        val trimmedName = fullName.trim()
+        val normalizedNumber = mobileNumber.trim()
+        if (trimmedName.length < 2) {
+            return@withContext AuthResult.Error("Please enter the reseller's full name.")
+        }
+        if (!isValidMobileNumber(normalizedNumber)) {
+            return@withContext AuthResult.Error("Enter a valid mobile number (7 to 15 digits).")
+        }
+        if (password.length < MIN_PASSWORD_LENGTH) {
+            return@withContext AuthResult.Error("Initial password must be at least $MIN_PASSWORD_LENGTH characters.")
+        }
+        if (commissionRate < 0.0 || commissionRate > 100.0) {
+            return@withContext AuthResult.Error("Commission rate must be between 0% and 100%.")
+        }
+
+        val barangay = barangayDao.getBarangayById(barangayId)
+            ?: return@withContext AuthResult.Error("Selected barangay not found.")
+
+        return@withContext try {
+            val existing = resellerDao.findByMobileNumber(normalizedNumber)
+            if (existing != null) {
+                return@withContext AuthResult.Error("This mobile number is already registered.")
+            }
+            val reseller = ResellerEntity(
+                fullName = trimmedName,
+                mobileNumber = normalizedNumber,
+                passwordHash = PasswordHasher.hash(password),
+                commissionRate = commissionRate,
+                barangayId = barangay.id,
+                originBarangay = barangay.originLabel,
+                createdAt = System.currentTimeMillis()
+            )
+            val id = resellerDao.insertReseller(reseller)
+            AuthResult.Success(reseller.copy(id = id))
+        } catch (_: SQLiteConstraintException) {
+            AuthResult.Error("This mobile number is already registered.")
+        }
+    }
+
     suspend fun loginReseller(mobileNumber: String, password: String): AuthResult<ResellerEntity> =
         withContext(Dispatchers.IO) {
             val normalizedNumber = mobileNumber.trim()
@@ -217,6 +282,73 @@ class AuthRepository(
 
             AuthResult.Success(reseller)
         }
+
+    suspend fun updateResellerInfo(
+        resellerId: Long,
+        fullName: String,
+        mobileNumber: String
+    ): AuthResult<ResellerEntity> = withContext(Dispatchers.IO) {
+        val trimmedName = fullName.trim()
+        val normalizedNumber = mobileNumber.trim()
+
+        if (trimmedName.length < 2) {
+            return@withContext AuthResult.Error("Please enter your full name.")
+        }
+        if (!isValidMobileNumber(normalizedNumber)) {
+            return@withContext AuthResult.Error("Enter a valid mobile number (7 to 15 digits, e.g., 09171234567).")
+        }
+
+        val current = resellerDao.getById(resellerId)
+            ?: return@withContext AuthResult.Error("Reseller account not found.")
+
+        val conflict = resellerDao.findByMobileNumber(normalizedNumber)
+        if (conflict != null && conflict.id != resellerId) {
+            return@withContext AuthResult.Error("This mobile number is already registered to another account.")
+        }
+
+        return@withContext try {
+            resellerDao.updateResellerInfo(
+                resellerId = resellerId,
+                fullName = trimmedName,
+                mobileNumber = normalizedNumber
+            )
+            val updated = resellerDao.getById(resellerId) ?: current.copy(
+                fullName = trimmedName,
+                mobileNumber = normalizedNumber
+            )
+            AuthResult.Success(updated)
+        } catch (_: SQLiteConstraintException) {
+            AuthResult.Error("This mobile number is already registered to another account.")
+        }
+    }
+
+    suspend fun updateResellerPassword(
+        resellerId: Long,
+        currentPassword: String,
+        newPassword: String,
+        confirmPassword: String
+    ): AuthResult<ResellerEntity> = withContext(Dispatchers.IO) {
+        if (currentPassword.isEmpty()) {
+            return@withContext AuthResult.Error("Please enter your current password.")
+        }
+        if (newPassword.length < MIN_PASSWORD_LENGTH) {
+            return@withContext AuthResult.Error("New password must be at least $MIN_PASSWORD_LENGTH characters.")
+        }
+        if (newPassword != confirmPassword) {
+            return@withContext AuthResult.Error("New passwords do not match.")
+        }
+
+        val reseller = resellerDao.getById(resellerId)
+            ?: return@withContext AuthResult.Error("Reseller account not found.")
+
+        if (!PasswordHasher.verify(currentPassword, reseller.passwordHash)) {
+            return@withContext AuthResult.Error("Current password is incorrect.")
+        }
+
+        val newHash = PasswordHasher.hash(newPassword)
+        resellerDao.updatePasswordHash(resellerId, newHash)
+        AuthResult.Success(reseller.copy(passwordHash = newHash))
+    }
 
     fun observeReseller(resellerId: Long): Flow<ResellerEntity?> = resellerDao.observeById(resellerId)
 

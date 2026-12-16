@@ -6,12 +6,18 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.entity.AdminSettingsEntity
+import com.example.data.local.entity.BarangayEntity
 import com.example.data.local.entity.ResellerEntity
 import com.example.data.local.entity.TicketPromoEntity
 import com.example.data.local.entity.VoucherOrderEntity
 import com.example.data.repository.AuthResult
+import com.example.data.repository.CartItemRequest
+import com.example.data.repository.PromoDraft
 import com.example.data.repository.VoucherRepository
+import com.example.util.BluetoothPrinterDevice
+import com.example.util.EscPosThermalPrinter
 import com.example.util.StorageHelper
+import com.example.util.ThermalPaperWidth
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -24,6 +30,7 @@ import kotlinx.coroutines.launch
 
 data class DashboardUiState(
     val adminSettings: AdminSettingsEntity = AdminSettingsEntity(),
+    val allBarangays: List<BarangayEntity> = emptyList(),
     val allPromos: List<TicketPromoEntity> = emptyList(),
     val activePromos: List<TicketPromoEntity> = emptyList(),
     val allResellers: List<ResellerEntity> = emptyList(),
@@ -35,10 +42,17 @@ data class DashboardUiState(
     val adminFeedbackIsError: Boolean = false,
     val mikrotikTestMessage: String? = null,
     val mikrotikTestIsError: Boolean = false,
+    val barangayTestMessage: String? = null,
+    val barangayTestIsError: Boolean = false,
     val adminErrorAlert: String? = null,
+    val pendingFallbackOrderId: Long? = null,
     val resellerFeedbackMessage: String? = null,
     val resellerFeedbackIsError: Boolean = false,
-    val pendingReceiptImagePath: String? = null
+    val pendingReceiptImagePath: String? = null,
+    val selectedPrinterName: String? = null,
+    val selectedPrinterAddress: String? = null,
+    val thermalPaperWidth: ThermalPaperWidth = ThermalPaperWidth.MM_58,
+    val isPrintingThermal: Boolean = false
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -56,7 +70,7 @@ class DashboardViewModel(
         }
 
         viewModelScope.launch {
-            combine(
+            val baseFlow = combine(
                 repository.adminSettingsFlow,
                 repository.allPromosFlow,
                 repository.activePromosFlow,
@@ -70,10 +84,14 @@ class DashboardViewModel(
                     allResellers = resellers,
                     allOrders = orders
                 )
-            }.collect { snapshot ->
+            }
+            combine(baseFlow, repository.allBarangaysFlow) { snapshot, barangays ->
+                snapshot to barangays
+            }.collect { (snapshot, barangays) ->
                 _uiState.update { state ->
                     state.copy(
                         adminSettings = snapshot.settings,
+                        allBarangays = barangays,
                         allPromos = snapshot.allPromos,
                         activePromos = snapshot.activePromos,
                         allResellers = snapshot.allResellers,
@@ -86,20 +104,31 @@ class DashboardViewModel(
         viewModelScope.launch {
             activeResellerId.flatMapLatest { id ->
                 if (id == null) {
-                    flowOf(Pair<ResellerEntity?, List<VoucherOrderEntity>>(null, emptyList()))
+                    flowOf(Triple<ResellerEntity?, List<VoucherOrderEntity>, List<TicketPromoEntity>>(null, emptyList(), emptyList()))
                 } else {
+                    val resellerAndPromos = repository.observeReseller(id).flatMapLatest { reseller ->
+                        val promoFlow = if (reseller?.barangayId != null) {
+                            repository.observeActivePromosForBarangay(reseller.barangayId)
+                        } else {
+                            repository.activePromosFlow
+                        }
+                        combine(flowOf(reseller), promoFlow) { r, promos ->
+                            r to promos
+                        }
+                    }
                     combine(
-                        repository.observeReseller(id),
+                        resellerAndPromos,
                         repository.observeOrdersForReseller(id)
-                    ) { reseller, orders ->
-                        Pair(reseller, orders)
+                    ) { (reseller, promos), orders ->
+                        Triple(reseller, orders, promos)
                     }
                 }
-            }.collect { (reseller, orders) ->
+            }.collect { (reseller, orders, scopedPromos) ->
                 _uiState.update { state ->
                     state.copy(
                         currentReseller = reseller,
-                        resellerOrders = orders
+                        resellerOrders = orders,
+                        activePromos = if (reseller != null) scopedPromos else state.activePromos
                     )
                 }
             }
@@ -123,13 +152,20 @@ class DashboardViewModel(
                 adminFeedbackMessage = null,
                 adminFeedbackIsError = false,
                 mikrotikTestMessage = null,
-                mikrotikTestIsError = false
+                mikrotikTestIsError = false,
+                barangayTestMessage = null,
+                barangayTestIsError = false
             )
         }
     }
 
     fun dismissAdminErrorAlert() {
-        _uiState.update { it.copy(adminErrorAlert = null) }
+        _uiState.update {
+            it.copy(
+                adminErrorAlert = null,
+                pendingFallbackOrderId = null
+            )
+        }
     }
 
     fun clearResellerFeedback() {
@@ -138,6 +174,159 @@ class DashboardViewModel(
 
     fun notifyResellerInfo(message: String) {
         _uiState.update { it.copy(resellerFeedbackMessage = message, resellerFeedbackIsError = false) }
+    }
+
+    fun addBarangay(
+        name: String,
+        remoteHostPort: String,
+        apiMode: String,
+        apiUsername: String,
+        apiPassword: String,
+        hotspotServer: String,
+        hotspotHeaderName: String,
+        voucherCodeLength: Int,
+        initialPromos: List<PromoDraft>? = null,
+        onSuccess: (BarangayEntity) -> Unit
+    ) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, adminFeedbackMessage = null) }
+            when (
+                val result = repository.addBarangay(
+                    name = name,
+                    remoteHostPort = remoteHostPort,
+                    apiMode = apiMode,
+                    apiUsername = apiUsername,
+                    apiPassword = apiPassword,
+                    hotspotServer = hotspotServer,
+                    hotspotHeaderName = hotspotHeaderName,
+                    voucherCodeLength = voucherCodeLength,
+                    initialPromos = initialPromos
+                )
+            ) {
+                is AuthResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            adminFeedbackMessage = "Added ${result.data.name} (${result.data.remoteHostPort}).",
+                            adminFeedbackIsError = false
+                        )
+                    }
+                    onSuccess(result.data)
+                }
+                is AuthResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            adminFeedbackMessage = result.message,
+                            adminFeedbackIsError = true
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun updateBarangayRouterSettings(
+        barangayId: Long,
+        name: String,
+        remoteHostPort: String,
+        apiMode: String,
+        apiUsername: String,
+        apiPassword: String,
+        hotspotServer: String,
+        hotspotHeaderName: String,
+        voucherCodeLength: Int,
+        voucherCodeCharset: String
+    ) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isBusy = true,
+                    adminFeedbackMessage = null,
+                    barangayTestMessage = null
+                )
+            }
+            when (
+                val result = repository.updateBarangayRouterSettings(
+                    barangayId = barangayId,
+                    name = name,
+                    remoteHostPort = remoteHostPort,
+                    apiMode = apiMode,
+                    apiUsername = apiUsername,
+                    apiPassword = apiPassword,
+                    hotspotServer = hotspotServer,
+                    hotspotHeaderName = hotspotHeaderName,
+                    voucherCodeLength = voucherCodeLength,
+                    voucherCodeCharset = voucherCodeCharset
+                )
+            ) {
+                is AuthResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            adminFeedbackMessage = "Saved router settings for ${result.data.name}.",
+                            adminFeedbackIsError = false
+                        )
+                    }
+                }
+                is AuthResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            adminFeedbackMessage = result.message,
+                            adminFeedbackIsError = true
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun testBarangayConnection(
+        barangayId: Long,
+        remoteHostPort: String,
+        apiMode: String,
+        username: String,
+        password: String
+    ) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isBusy = true,
+                    barangayTestMessage = null,
+                    barangayTestIsError = false
+                )
+            }
+            when (
+                val result = repository.testBarangayConnection(
+                    barangayId = barangayId,
+                    remoteHostPort = remoteHostPort,
+                    apiMode = apiMode,
+                    username = username,
+                    password = password
+                )
+            ) {
+                is AuthResult.Success -> {
+                    val info = result.data
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            barangayTestMessage = "Online: ${info.boardName} (${info.version})",
+                            barangayTestIsError = false
+                        )
+                    }
+                }
+                is AuthResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            barangayTestMessage = result.message,
+                            barangayTestIsError = true
+                        )
+                    }
+                }
+            }
+        }
     }
 
     fun uploadGcashQrImage(context: Context, uri: Uri) {
@@ -292,6 +481,7 @@ class DashboardViewModel(
         priceInput: String,
         mikrotikProfile: String,
         isActive: Boolean,
+        barangayId: Long? = null,
         onSuccess: () -> Unit
     ) {
         val parsedPrice = priceInput.trim().toDoubleOrNull()
@@ -313,7 +503,8 @@ class DashboardViewModel(
                     title = title,
                     price = parsedPrice,
                     mikrotikProfile = mikrotikProfile,
-                    isActive = isActive
+                    isActive = isActive,
+                    barangayId = barangayId
                 )
             ) {
                 is AuthResult.Success -> {
@@ -354,7 +545,7 @@ class DashboardViewModel(
     fun updateResellerCommission(
         resellerId: Long,
         commissionInput: String,
-        onSuccess: () -> Unit
+        onSuccess: () -> Unit = {}
     ) {
         val parsed = commissionInput.trim().toDoubleOrNull()
         if (parsed == null) {
@@ -373,7 +564,39 @@ class DashboardViewModel(
                     _uiState.update {
                         it.copy(
                             isBusy = false,
-                            adminFeedbackMessage = "Reseller commission updated to ${parsed.toInt()}%.",
+                            adminFeedbackMessage = "Reseller commission updated to ${if (parsed % 1.0 == 0.0) parsed.toInt() else parsed}%.",
+                            adminFeedbackIsError = false
+                        )
+                    }
+                    onSuccess()
+                }
+                is AuthResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            adminFeedbackMessage = result.message,
+                            adminFeedbackIsError = true
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun deleteReseller(
+        resellerId: Long,
+        onSuccess: () -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, adminFeedbackMessage = null) }
+            when (val result = repository.deleteReseller(resellerId)) {
+                is AuthResult.Success -> {
+                    val removed = result.data
+                    val fromSuffix = removed.originBarangay.takeIf { it.isNotBlank() }?.let { " from $it" } ?: ""
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            adminFeedbackMessage = "Removed reseller ${removed.fullName}$fromSuffix.",
                             adminFeedbackIsError = false
                         )
                     }
@@ -398,15 +621,17 @@ class DashboardViewModel(
                 it.copy(
                     isBusy = true,
                     adminFeedbackMessage = null,
-                    adminErrorAlert = null
+                    adminErrorAlert = null,
+                    pendingFallbackOrderId = null
                 )
             }
             when (val result = repository.approveOrderAndGenerateTickets(orderId)) {
                 is AuthResult.Success -> {
+                    val origin = result.data.originBarangay.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
                     _uiState.update {
                         it.copy(
                             isBusy = false,
-                            adminFeedbackMessage = "Order #${result.data.id} approved! Created ${result.data.quantity} MikroTik vouchers (${result.data.mikrotikComment}).",
+                            adminFeedbackMessage = "Order #${result.data.id}$origin approved! Created ${result.data.quantity} MikroTik vouchers.",
                             adminFeedbackIsError = false
                         )
                     }
@@ -417,7 +642,66 @@ class DashboardViewModel(
                             isBusy = false,
                             adminFeedbackMessage = result.message,
                             adminFeedbackIsError = true,
-                            adminErrorAlert = result.message
+                            adminErrorAlert = result.message,
+                            pendingFallbackOrderId = orderId
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun approveOrderOfflinePreview(orderId: Long) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isBusy = true,
+                    adminErrorAlert = null,
+                    pendingFallbackOrderId = null
+                )
+            }
+            when (val result = repository.approveOrderOfflinePreview(orderId)) {
+                is AuthResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            adminFeedbackMessage = "Preview mode: Order #${result.data.id} approved offline with ${result.data.quantity} demo vouchers.",
+                            adminFeedbackIsError = false
+                        )
+                    }
+                }
+                is AuthResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            adminFeedbackMessage = result.message,
+                            adminFeedbackIsError = true
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun rejectOrder(orderId: Long, reason: String? = null) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, adminFeedbackMessage = null) }
+            when (val result = repository.rejectOrder(orderId, reason)) {
+                is AuthResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            adminFeedbackMessage = "Order #$orderId rejected.",
+                            adminFeedbackIsError = false
+                        )
+                    }
+                }
+                is AuthResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            adminFeedbackMessage = result.message,
+                            adminFeedbackIsError = true
                         )
                     }
                 }
@@ -462,7 +746,16 @@ class DashboardViewModel(
     fun submitPaymentOrder(
         promoId: Long,
         quantity: Int,
-        gcashRefNumber: String,
+        onSuccess: () -> Unit
+    ) {
+        submitBatchPaymentOrder(
+            items = listOf(CartItemRequest(promoId = promoId, quantity = quantity)),
+            onSuccess = onSuccess
+        )
+    }
+
+    fun submitBatchPaymentOrder(
+        items: List<CartItemRequest>,
         onSuccess: () -> Unit
     ) {
         val resellerId = activeResellerId.value ?: return
@@ -471,11 +764,10 @@ class DashboardViewModel(
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, resellerFeedbackMessage = null) }
             when (
-                val result = repository.submitOrder(
+                val result = repository.submitBatchOrder(
                     resellerId = resellerId,
-                    promoId = promoId,
-                    quantity = quantity,
-                    gcashRefNumber = gcashRefNumber,
+                    items = items,
+                    gcashRefNumber = "",
                     receiptImagePath = receiptPath
                 )
             ) {
@@ -484,7 +776,7 @@ class DashboardViewModel(
                         it.copy(
                             isBusy = false,
                             pendingReceiptImagePath = null,
-                            resellerFeedbackMessage = "Payment confirmation submitted! Order #${result.data.id} is pending Admin approval.",
+                            resellerFeedbackMessage = "Combined order submitted! Order #${result.data.id} (${result.data.quantity} pcs) is pending Admin approval.",
                             resellerFeedbackIsError = false
                         )
                     }
@@ -504,28 +796,158 @@ class DashboardViewModel(
     }
 
     fun downloadTicketFiles(context: Context, order: VoucherOrderEntity) {
+        exportPrintableSheet(context, order, StorageHelper.SheetExportFormat.PDF)
+    }
+
+    fun exportPrintableSheet(
+        context: Context,
+        order: VoucherOrderEntity,
+        format: StorageHelper.SheetExportFormat
+    ) {
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
-            val result = StorageHelper.exportVoucherStubPdfAndHtml(context, order)
+            val result = StorageHelper.exportVoucherSheet(context, order, format)
             result.fold(
                 onSuccess = { exported ->
+                    val message = when (exported.format) {
+                        StorageHelper.SheetExportFormat.PDF -> {
+                            "Saved 4-column PDF (${exported.pdfFileName}) & HTML to ${exported.locationLabel}."
+                        }
+                        StorageHelper.SheetExportFormat.PNG -> {
+                            val pagesText = if (exported.pageCount > 1) {
+                                "${exported.pageCount} PNG pages"
+                            } else {
+                                exported.primaryFileName
+                            }
+                            "Saved 4-column PNG grid ($pagesText) to ${exported.locationLabel}."
+                        }
+                    }
                     _uiState.update {
                         it.copy(
                             isBusy = false,
-                            resellerFeedbackMessage = "Saved ${exported.pdfFileName} & ${exported.htmlFileName} to ${exported.locationLabel}.",
+                            resellerFeedbackMessage = message,
                             resellerFeedbackIsError = false
                         )
                     }
-                    StorageHelper.openOrSharePdf(context, exported.shareablePdfFile)
+                    if (exported.format == StorageHelper.SheetExportFormat.PNG && exported.shareablePngFile != null) {
+                        StorageHelper.openOrSharePng(context, exported.shareablePngFile)
+                    } else {
+                        StorageHelper.openOrSharePdf(context, exported.shareablePdfFile)
+                    }
                 },
                 onFailure = { error ->
                     _uiState.update {
                         it.copy(
                             isBusy = false,
-                            resellerFeedbackMessage = error.message ?: "Failed to generate voucher PDF.",
+                            resellerFeedbackMessage = error.message ?: "Failed to generate printable sheet.",
                             resellerFeedbackIsError = true
                         )
                     }
+                }
+            )
+        }
+    }
+
+    fun loadSavedPrinterPrefs(context: Context) {
+        val savedPrinter = EscPosThermalPrinter.getSavedPrinter(context)
+        val savedWidth = EscPosThermalPrinter.getSavedPaperWidth(context)
+        _uiState.update {
+            it.copy(
+                selectedPrinterName = savedPrinter?.name,
+                selectedPrinterAddress = savedPrinter?.address,
+                thermalPaperWidth = savedWidth
+            )
+        }
+    }
+
+    fun selectThermalPrinter(context: Context, device: BluetoothPrinterDevice) {
+        EscPosThermalPrinter.saveSelectedPrinter(context, device)
+        _uiState.update {
+            it.copy(
+                selectedPrinterName = device.name,
+                selectedPrinterAddress = device.address
+            )
+        }
+    }
+
+    fun setThermalPaperWidth(context: Context, width: ThermalPaperWidth) {
+        EscPosThermalPrinter.savePaperWidth(context, width)
+        _uiState.update { it.copy(thermalPaperWidth = width) }
+    }
+
+    fun testPrintThermalPrinter(
+        context: Context,
+        hotspotHeader: String,
+        onComplete: (message: String, isError: Boolean) -> Unit
+    ) {
+        val address = _uiState.value.selectedPrinterAddress
+        val printerName = _uiState.value.selectedPrinterName ?: "Thermal Printer"
+        val width = _uiState.value.thermalPaperWidth
+        if (address.isNullOrBlank()) {
+            onComplete("Select a paired Bluetooth mini printer first.", true)
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isPrintingThermal = true) }
+            val bytes = EscPosThermalPrinter.buildTestPrintBytes(
+                paperWidth = width,
+                hotspotHeader = hotspotHeader,
+                printerName = printerName
+            )
+            val result = EscPosThermalPrinter.sendBytesToPrinter(context, address, bytes)
+            _uiState.update { it.copy(isPrintingThermal = false) }
+            result.fold(
+                onSuccess = {
+                    onComplete("Test print sent to $printerName (${width.shortLabel}).", false)
+                },
+                onFailure = { err ->
+                    onComplete(err.message ?: "Test print failed.", true)
+                }
+            )
+        }
+    }
+
+    fun printOrderViaBluetooth(
+        context: Context,
+        order: VoucherOrderEntity,
+        onComplete: (message: String, isError: Boolean) -> Unit
+    ) {
+        val address = _uiState.value.selectedPrinterAddress
+        val printerName = _uiState.value.selectedPrinterName ?: "Thermal Printer"
+        val width = _uiState.value.thermalPaperWidth
+        if (address.isNullOrBlank()) {
+            onComplete("Select a paired Bluetooth mini printer first.", true)
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isPrintingThermal = true) }
+            val bytes = EscPosThermalPrinter.buildOrderThermalBytes(
+                order = order,
+                paperWidth = width
+            )
+            val result = EscPosThermalPrinter.sendBytesToPrinter(context, address, bytes)
+            result.fold(
+                onSuccess = {
+                    val count = order.stubEntries().size
+                    _uiState.update {
+                        it.copy(
+                            isPrintingThermal = false,
+                            resellerFeedbackMessage = "Printed $count vouchers on $printerName (${width.shortLabel}).",
+                            resellerFeedbackIsError = false
+                        )
+                    }
+                    onComplete("Printed $count vouchers cleanly.", false)
+                },
+                onFailure = { err ->
+                    val errMsg = err.message ?: "Bluetooth printing failed."
+                    _uiState.update {
+                        it.copy(
+                            isPrintingThermal = false,
+                            resellerFeedbackMessage = errMsg,
+                            resellerFeedbackIsError = true
+                        )
+                    }
+                    onComplete(errMsg, true)
                 }
             )
         }

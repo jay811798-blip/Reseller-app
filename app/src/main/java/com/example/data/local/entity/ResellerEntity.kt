@@ -14,5 +14,7 @@ data class ResellerEntity(
     val mobileNumber: String,
     val passwordHash: String,
     val commissionRate: Double = 0.0,
+    val barangayId: Long? = null,
+    val originBarangay: String = "",
     val createdAt: Long = System.currentTimeMillis()
 )

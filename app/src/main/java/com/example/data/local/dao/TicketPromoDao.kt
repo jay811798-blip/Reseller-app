@@ -13,14 +13,32 @@ interface TicketPromoDao {
     @Query("SELECT * FROM ticket_promos ORDER BY price ASC, createdAt ASC")
     fun observeAllPromos(): Flow<List<TicketPromoEntity>>
 
-    @Query("SELECT * FROM ticket_promos WHERE isActive = 1 ORDER BY price ASC, createdAt ASC")
+    @Query("SELECT * FROM ticket_promos ORDER BY price ASC, createdAt ASC")
+    suspend fun getAllPromos(): List<TicketPromoEntity>
+
+    @Query("SELECT * FROM ticket_promos WHERE isActive = 1 AND barangayId IS NULL ORDER BY price ASC, createdAt ASC")
     fun observeActivePromos(): Flow<List<TicketPromoEntity>>
+
+    @Query("SELECT * FROM ticket_promos WHERE barangayId = :barangayId ORDER BY price ASC, createdAt ASC")
+    fun observePromosForBarangay(barangayId: Long): Flow<List<TicketPromoEntity>>
+
+    @Query("SELECT * FROM ticket_promos WHERE isActive = 1 AND barangayId = :barangayId ORDER BY price ASC, createdAt ASC")
+    fun observeActivePromosForBarangay(barangayId: Long): Flow<List<TicketPromoEntity>>
+
+    @Query("SELECT * FROM ticket_promos WHERE barangayId = :barangayId ORDER BY price ASC, createdAt ASC")
+    suspend fun getPromosForBarangay(barangayId: Long): List<TicketPromoEntity>
 
     @Query("SELECT * FROM ticket_promos WHERE id = :id LIMIT 1")
     suspend fun getById(id: Long): TicketPromoEntity?
 
     @Query("SELECT COUNT(*) FROM ticket_promos")
     suspend fun getCount(): Int
+
+    @Query("SELECT COUNT(*) FROM ticket_promos WHERE barangayId IS NULL")
+    suspend fun getGlobalFallbackCount(): Int
+
+    @Query("SELECT COUNT(*) FROM ticket_promos WHERE barangayId = :barangayId")
+    suspend fun getCountForBarangay(barangayId: Long): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertPromo(promo: TicketPromoEntity): Long

@@ -30,7 +30,9 @@ data class AuthUiState(
     val adminCredentialUpdateError: String? = null,
     val adminCredentialUpdateSuccess: String? = null,
     val activationCodeActionError: String? = null,
-    val activationCodeActionSuccess: String? = null
+    val activationCodeActionSuccess: String? = null,
+    val resellerAccountError: String? = null,
+    val resellerAccountSuccess: String? = null
 )
 
 class AuthViewModel(
@@ -101,6 +103,15 @@ class AuthViewModel(
         }
     }
 
+    fun clearResellerAccountMessages() {
+        _uiState.update {
+            it.copy(
+                resellerAccountError = null,
+                resellerAccountSuccess = null
+            )
+        }
+    }
+
     fun notifyCodeCopied(code: String) {
         _uiState.update {
             it.copy(
@@ -110,7 +121,13 @@ class AuthViewModel(
         }
     }
 
-    fun generateActivationCodes(count: Int, commissionPercentInput: String) {
+    fun generateActivationCodes(
+        count: Int,
+        commissionPercentInput: String,
+        barangayId: Long? = null,
+        originBarangay: String = "",
+        createdBy: String = "Admin"
+    ) {
         val commissionRate = if (commissionPercentInput.isBlank()) {
             0.0
         } else {
@@ -133,13 +150,22 @@ class AuthViewModel(
                     activationCodeActionSuccess = null
                 )
             }
-            when (val result = repository.generateActivationCodes(count, commissionRate)) {
+            when (
+                val result = repository.generateActivationCodes(
+                    count = count,
+                    presetCommissionRate = commissionRate,
+                    barangayId = barangayId,
+                    originBarangay = originBarangay,
+                    createdBy = createdBy
+                )
+            ) {
                 is AuthResult.Success -> {
                     val generatedCount = result.data.size
+                    val originSuffix = if (originBarangay.isNotBlank()) " ($originBarangay)" else ""
                     val message = if (generatedCount == 1) {
-                        "Generated activation code ${result.data.first().code}."
+                        "Generated activation code ${result.data.first().code}$originSuffix."
                     } else {
-                        "Generated $generatedCount new activation codes."
+                        "Generated $generatedCount new activation codes$originSuffix."
                     }
                     _uiState.update {
                         it.copy(
@@ -155,6 +181,58 @@ class AuthViewModel(
                             isLoading = false,
                             activationCodeActionError = result.message,
                             activationCodeActionSuccess = null
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun createResellerForBarangay(
+        fullName: String,
+        mobileNumber: String,
+        password: String,
+        commissionInput: String,
+        barangayId: Long,
+        onSuccess: () -> Unit
+    ) {
+        val commissionRate = if (commissionInput.isBlank()) {
+            0.0
+        } else {
+            commissionInput.trim().toDoubleOrNull() ?: run {
+                _uiState.update {
+                    it.copy(activationCodeActionError = "Enter a valid commission percentage (0 to 100).")
+                }
+                return
+            }
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, activationCodeActionError = null) }
+            when (
+                val result = repository.createResellerForBarangay(
+                    fullName = fullName,
+                    mobileNumber = mobileNumber,
+                    password = password,
+                    commissionRate = commissionRate,
+                    barangayId = barangayId
+                )
+            ) {
+                is AuthResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            activationCodeActionSuccess = "Added reseller ${result.data.fullName} to ${result.data.originBarangay}.",
+                            activationCodeActionError = null
+                        )
+                    }
+                    onSuccess()
+                }
+                is AuthResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            activationCodeActionError = result.message
                         )
                     }
                 }
@@ -334,6 +412,96 @@ class AuthViewModel(
         }
     }
 
+    fun updateResellerInfo(
+        resellerId: Long,
+        fullName: String,
+        mobileNumber: String,
+        onSuccess: () -> Unit
+    ) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isLoading = true,
+                    resellerAccountError = null,
+                    resellerAccountSuccess = null
+                )
+            }
+            when (
+                val result = repository.updateResellerInfo(
+                    resellerId = resellerId,
+                    fullName = fullName,
+                    mobileNumber = mobileNumber
+                )
+            ) {
+                is AuthResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            loggedInReseller = result.data,
+                            resellerAccountError = null,
+                            resellerAccountSuccess = "Reseller account information updated."
+                        )
+                    }
+                    onSuccess()
+                }
+                is AuthResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            resellerAccountError = result.message
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun updateResellerPassword(
+        resellerId: Long,
+        currentPassword: String,
+        newPassword: String,
+        confirmPassword: String,
+        onSuccess: () -> Unit
+    ) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isLoading = true,
+                    resellerAccountError = null,
+                    resellerAccountSuccess = null
+                )
+            }
+            when (
+                val result = repository.updateResellerPassword(
+                    resellerId = resellerId,
+                    currentPassword = currentPassword,
+                    newPassword = newPassword,
+                    confirmPassword = confirmPassword
+                )
+            ) {
+                is AuthResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            loggedInReseller = result.data,
+                            resellerAccountError = null,
+                            resellerAccountSuccess = "Password updated successfully."
+                        )
+                    }
+                    onSuccess()
+                }
+                is AuthResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            resellerAccountError = result.message
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     fun logout() {
         _uiState.update {
             it.copy(
@@ -345,7 +513,9 @@ class AuthViewModel(
                 adminCredentialUpdateError = null,
                 adminCredentialUpdateSuccess = null,
                 activationCodeActionError = null,
-                activationCodeActionSuccess = null
+                activationCodeActionSuccess = null,
+                resellerAccountError = null,
+                resellerAccountSuccess = null
             )
         }
     }

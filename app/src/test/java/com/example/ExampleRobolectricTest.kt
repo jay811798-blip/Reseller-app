@@ -5,6 +5,7 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.AppDatabase
 import com.example.data.local.entity.AdminSettingsEntity
+import com.example.data.local.entity.BarangayEntity
 import com.example.data.local.entity.VoucherOrderEntity
 import com.example.data.remote.MikrotikClient
 import com.example.data.remote.MikrotikResult
@@ -12,8 +13,14 @@ import com.example.data.remote.MikrotikSystemInfo
 import com.example.data.remote.OkHttpMikrotikClient
 import com.example.data.repository.AuthRepository
 import com.example.data.repository.AuthResult
+import com.example.data.repository.CartItemRequest
+import com.example.data.repository.MonthYearKey
+import com.example.data.repository.PromoDraft
 import com.example.data.repository.VoucherRepository
+import com.example.util.EscPosThermalPrinter
 import com.example.util.StorageHelper
+import com.example.util.ThermalPaperWidth
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -42,18 +49,21 @@ class ExampleRobolectricTest {
             val server: String,
             val profile: String,
             val voucherCode: String,
-            val comment: String
+            val comment: String,
+            val apiMode: String = BarangayEntity.API_MODE_REST
         )
 
         var shouldFailConnection = false
         var shouldFailUserCreation = false
         val createdUsers = mutableListOf<CreatedUserCall>()
+        val testedEndpoints = mutableListOf<Pair<String, String>>()
 
         override suspend fun testConnection(
             routerIp: String,
             username: String,
             password: String
         ): MikrotikResult<MikrotikSystemInfo> {
+            testedEndpoints.add(routerIp to BarangayEntity.API_MODE_REST)
             return if (shouldFailConnection) {
                 MikrotikResult.Error("Router unreachable")
             } else {
@@ -61,6 +71,26 @@ class ExampleRobolectricTest {
                     MikrotikSystemInfo(
                         boardName = "hEX",
                         version = "7.14.2",
+                        platform = "MikroTik"
+                    )
+                )
+            }
+        }
+
+        override suspend fun testConnectionWithMode(
+            routerHostPort: String,
+            username: String,
+            password: String,
+            apiMode: String
+        ): MikrotikResult<MikrotikSystemInfo> {
+            testedEndpoints.add(routerHostPort to apiMode)
+            return if (shouldFailConnection) {
+                MikrotikResult.Error("Router unreachable at $routerHostPort ($apiMode)")
+            } else {
+                MikrotikResult.Success(
+                    MikrotikSystemInfo(
+                        boardName = "hEX",
+                        version = "7.15.3",
                         platform = "MikroTik"
                     )
                 )
@@ -76,18 +106,41 @@ class ExampleRobolectricTest {
             voucherCode: String,
             comment: String
         ): MikrotikResult<Unit> {
+            return createHotspotVoucherUserWithMode(
+                routerHostPort = routerIp,
+                username = username,
+                password = password,
+                server = server,
+                profile = profile,
+                voucherCode = voucherCode,
+                comment = comment,
+                apiMode = BarangayEntity.API_MODE_REST
+            )
+        }
+
+        override suspend fun createHotspotVoucherUserWithMode(
+            routerHostPort: String,
+            username: String,
+            password: String,
+            server: String,
+            profile: String,
+            voucherCode: String,
+            comment: String,
+            apiMode: String
+        ): MikrotikResult<Unit> {
             if (shouldFailUserCreation) {
-                return MikrotikResult.Error("Could not reach MikroTik at $routerIp")
+                return MikrotikResult.Error("Could not reach MikroTik at $routerHostPort")
             }
             createdUsers.add(
                 CreatedUserCall(
-                    routerIp = routerIp,
+                    routerIp = routerHostPort,
                     username = username,
                     password = password,
                     server = server,
                     profile = profile,
                     voucherCode = voucherCode,
-                    comment = comment
+                    comment = comment,
+                    apiMode = apiMode
                 )
             )
             return MikrotikResult.Success(Unit)
@@ -116,6 +169,13 @@ class ExampleRobolectricTest {
     @After
     fun teardown() {
         database.close()
+    }
+
+    private fun createSampleReceiptPath(fileName: String = "receipt_sample.jpg"): String {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val file = File(context.cacheDir, fileName)
+        file.writeBytes(byteArrayOf(1, 2, 3, 4))
+        return file.absolutePath
     }
 
     @Test
@@ -243,8 +303,7 @@ class ExampleRobolectricTest {
             resellerId = reseller.id,
             promoId = oneDayPromo.id,
             quantity = 10,
-            gcashRefNumber = "901234567890",
-            receiptImagePath = null
+            receiptImagePath = createSampleReceiptPath("receipt_mahin.jpg")
         )
         assertTrue(orderResult is AuthResult.Success)
         val pendingOrder = (orderResult as AuthResult.Success).data
@@ -305,5 +364,571 @@ class ExampleRobolectricTest {
         assertTrue(pdfText.contains("SanRamon"))
         assertTrue(pdfText.contains("PHP 20.00"))
         assertTrue(pdfText.contains(codes.first()))
+    }
+
+    @Test
+    fun `sample barangays and resellers are seeded with pending queue and monthly summary`() = runTest {
+        voucherRepository.ensureDefaultsSeeded()
+
+        val barangays = voucherRepository.allBarangaysFlow.first()
+        val resellers = voucherRepository.allResellersFlow.first()
+        val orders = voucherRepository.allOrdersFlow.first()
+
+        assertEquals(10, barangays.size)
+        assertEquals(26, resellers.size)
+        assertEquals(5, orders.count { it.status == VoucherOrderEntity.STATUS_PENDING })
+
+        val firstReseller = resellers.first { it.originBarangay == "Brgy. Mapesay" }
+        val firstResellerOrders = orders.filter { it.resellerId == firstReseller.id }
+        val currentMonthSummary = VoucherRepository.computeMonthlySummary(
+            orders = firstResellerOrders,
+            month = MonthYearKey.current()
+        )
+        assertTrue(currentMonthSummary.ticketsBought > 0)
+        assertTrue(currentMonthSummary.ticketsRedeemed <= currentMonthSummary.ticketsBought)
+        assertEquals(
+            currentMonthSummary.ticketsBought - currentMonthSummary.ticketsRedeemed,
+            currentMonthSummary.ticketsRemaining
+        )
+        assertEquals(
+            VoucherRepository.roundCurrency(
+                currentMonthSummary.grossSales - currentMonthSummary.resellerCommission
+            ),
+            currentMonthSummary.netAdminShare,
+            0.01
+        )
+    }
+
+    @Test
+    fun `barangay tunnel router 8728 origin activation code approval and rejection flow`() = runTest {
+        voucherRepository.ensureDefaultsSeeded()
+
+        assertEquals("tunnel2.mozitechsvc.com" to 53760, OkHttpMikrotikClient.parseHostAndPort("tunnel2.mozitechsvc.com:53760"))
+        assertEquals("10.10.10.1" to 8728, OkHttpMikrotikClient.parseHostAndPort("10.10.10.1"))
+
+        val addBarangayResult = voucherRepository.addBarangay(
+            name = "Brgy. Kalayaan",
+            remoteHostPort = "tunnel9.mozitechsvc.com:53999",
+            apiMode = BarangayEntity.API_MODE_ROUTEROS_8728,
+            apiUsername = "voucher_hex",
+            apiPassword = "secret",
+            hotspotServer = "hotspot1",
+            hotspotHeaderName = "R_WIFI",
+            voucherCodeLength = 6
+        )
+        assertTrue(addBarangayResult is AuthResult.Success)
+        val barangay = (addBarangayResult as AuthResult.Success).data
+        assertEquals("Brgy. Kalayaan", barangay.originLabel)
+
+        val testResult = voucherRepository.testBarangayConnection(
+            barangayId = barangay.id,
+            remoteHostPort = barangay.remoteHostPort,
+            apiMode = BarangayEntity.API_MODE_ROUTEROS_8728,
+            username = barangay.apiUsername,
+            password = barangay.apiPassword
+        )
+        assertTrue(testResult is AuthResult.Success)
+        assertEquals(
+            "tunnel9.mozitechsvc.com:53999" to BarangayEntity.API_MODE_ROUTEROS_8728,
+            fakeMikrotikClient.testedEndpoints.last()
+        )
+
+        val updatedBarangay = database.barangayDao().getBarangayById(barangay.id)
+        assertEquals(BarangayEntity.STATUS_ONLINE, updatedBarangay?.connectionStatus)
+
+        val codeResult = authRepository.generateActivationCodes(
+            count = 1,
+            presetCommissionRate = 25.0,
+            barangayId = barangay.id,
+            originBarangay = barangay.originLabel,
+            createdBy = "Admin"
+        )
+        assertTrue(codeResult is AuthResult.Success)
+        val generatedCode = (codeResult as AuthResult.Success).data.first()
+        assertEquals("Brgy. Kalayaan", generatedCode.originBarangay)
+        assertEquals("Admin", generatedCode.createdBy)
+
+        val resellerResult = authRepository.registerReseller(
+            fullName = "Arjun Santos",
+            mobileNumber = "09179990001",
+            password = "pass1234",
+            activationCode = generatedCode.code
+        )
+        assertTrue(resellerResult is AuthResult.Success)
+        val reseller = (resellerResult as AuthResult.Success).data
+        assertEquals(barangay.id, reseller.barangayId)
+        assertEquals("Brgy. Kalayaan", reseller.originBarangay)
+        assertEquals(25.0, reseller.commissionRate, 0.001)
+
+        val promo10 = voucherRepository.activePromosFlow.first().first { it.price == 10.0 }
+        val orderToApprove = (voucherRepository.submitOrder(
+            resellerId = reseller.id,
+            promoId = promo10.id,
+            quantity = 4,
+            receiptImagePath = createSampleReceiptPath("receipt_kalayaan_1.jpg")
+        ) as AuthResult.Success).data
+        assertEquals("Brgy. Kalayaan", orderToApprove.originBarangay)
+        assertEquals(30.0, orderToApprove.netAmountToPay, 0.001)
+
+        val approveResult = voucherRepository.approveOrderAndGenerateTickets(orderToApprove.id)
+        assertTrue(approveResult is AuthResult.Success)
+        val approved = (approveResult as AuthResult.Success).data
+        assertEquals("R_WIFI", approved.hotspotHeaderName)
+        assertEquals(4, fakeMikrotikClient.createdUsers.size)
+        fakeMikrotikClient.createdUsers.forEach { call ->
+            assertEquals("tunnel9.mozitechsvc.com:53999", call.routerIp)
+            assertEquals(BarangayEntity.API_MODE_ROUTEROS_8728, call.apiMode)
+            assertEquals("hotspot1", call.server)
+        }
+
+        val orderToReject = (voucherRepository.submitOrder(
+            resellerId = reseller.id,
+            promoId = promo10.id,
+            quantity = 2,
+            receiptImagePath = createSampleReceiptPath("receipt_kalayaan_2.jpg")
+        ) as AuthResult.Success).data
+        val rejectResult = voucherRepository.rejectOrder(orderToReject.id, "Unverified GCash ref")
+        assertTrue(rejectResult is AuthResult.Success)
+        val rejectedEntity = database.voucherOrderDao().getOrderById(orderToReject.id)
+        assertEquals(VoucherOrderEntity.STATUS_REJECTED, rejectedEntity?.status)
+        assertEquals("Unverified GCash ref", rejectedEntity?.rejectionReason)
+
+        val resellerOrders = voucherRepository.observeOrdersForReseller(reseller.id).first()
+        val report = VoucherRepository.computeMonthlySummary(resellerOrders, MonthYearKey.current())
+        assertEquals(4, report.ticketsBought)
+        assertEquals(40.0, report.grossSales, 0.01)
+        assertEquals(10.0, report.resellerCommission, 0.01)
+        assertEquals(1, report.promoBreakdown.size)
+        assertEquals(4, report.promoBreakdown.first().ticketsCount)
+        assertEquals(40.0, report.promoBreakdown.first().grossSales, 0.01)
+        assertEquals(10.0, report.promoBreakdown.first().resellerCommission, 0.01)
+    }
+
+    @Test
+    fun `per-barangay ticket prices and profiles drive reseller orders and monthly computations`() = runTest {
+        voucherRepository.ensureDefaultsSeeded()
+
+        val brgyA = (voucherRepository.addBarangay(
+            name = "Brgy. Northside",
+            remoteHostPort = "tunnel7.mozitechsvc.com:53901",
+            apiMode = BarangayEntity.API_MODE_REST,
+            apiUsername = "voucher_hex",
+            apiPassword = "secret",
+            hotspotServer = "all",
+            hotspotHeaderName = "NORTH_WIFI",
+            voucherCodeLength = 6,
+            initialPromos = listOf(
+                PromoDraft("2 Hours", 8.0, "2hrs-8php"),
+                PromoDraft("1 Day", 25.0, "1day-25php")
+            )
+        ) as AuthResult.Success).data
+
+        val brgyB = (voucherRepository.addBarangay(
+            name = "Brgy. Southside",
+            remoteHostPort = "tunnel8.mozitechsvc.com:53902",
+            apiMode = BarangayEntity.API_MODE_REST,
+            apiUsername = "voucher_hex",
+            apiPassword = "secret",
+            hotspotServer = "all",
+            hotspotHeaderName = "SOUTH_WIFI",
+            voucherCodeLength = 6,
+            initialPromos = listOf(
+                PromoDraft("1 Hour", 5.0, "1hr-5php")
+            )
+        ) as AuthResult.Success).data
+
+        val promosAInitial = voucherRepository.observePromosForBarangay(brgyA.id).first()
+        assertEquals(2, promosAInitial.size)
+
+        // Add and edit promo on Brgy. Northside
+        val addedPromo = (voucherRepository.savePromo(
+            promoId = null,
+            title = "3 Days VIP",
+            price = 60.0,
+            mikrotikProfile = "3days-60php",
+            isActive = true,
+            barangayId = brgyA.id
+        ) as AuthResult.Success).data
+        assertEquals(brgyA.id, addedPromo.barangayId)
+
+        val editedPromo = (voucherRepository.savePromo(
+            promoId = addedPromo.id,
+            title = "3 Days Super",
+            price = 65.0,
+            mikrotikProfile = "3days-65php",
+            isActive = true,
+            barangayId = brgyA.id
+        ) as AuthResult.Success).data
+        assertEquals(brgyA.id, editedPromo.barangayId)
+        assertEquals(65.0, editedPromo.price, 0.001)
+
+        val promosB = voucherRepository.observeActivePromosForBarangay(brgyB.id).first()
+        assertEquals(1, promosB.size)
+        assertEquals(5.0, promosB.first().price, 0.001)
+
+        // Register reseller linked to Brgy. Northside with 20% commission
+        val codeA = (authRepository.generateActivationCodes(
+            count = 1,
+            presetCommissionRate = 20.0,
+            barangayId = brgyA.id,
+            originBarangay = brgyA.originLabel,
+            createdBy = "Admin"
+        ) as AuthResult.Success).data.first().code
+
+        val resellerA = (authRepository.registerReseller(
+            fullName = "Marco Diaz",
+            mobileNumber = "09178889900",
+            password = "pass1234",
+            activationCode = codeA
+        ) as AuthResult.Success).data
+
+        // Ordering a promo from Brgy. Southside must be rejected for a Northside reseller
+        val crossOrderResult = voucherRepository.submitOrder(
+            resellerId = resellerA.id,
+            promoId = promosB.first().id,
+            quantity = 5,
+            receiptImagePath = createSampleReceiptPath("receipt_cross.jpg")
+        )
+        assertTrue(crossOrderResult is AuthResult.Error)
+
+        // Ordering Northside's ₱65 custom promo computes pricing & monthly summary from it
+        val validOrder = (voucherRepository.submitOrder(
+            resellerId = resellerA.id,
+            promoId = editedPromo.id,
+            quantity = 4,
+            receiptImagePath = createSampleReceiptPath("receipt_north.jpg")
+        ) as AuthResult.Success).data
+        assertEquals(260.0, validOrder.totalPrice, 0.001)
+        assertEquals(52.0, validOrder.discountAmount, 0.001)
+        assertEquals(208.0, validOrder.netAmountToPay, 0.001)
+        assertEquals("3days-65php", validOrder.mikrotikProfile)
+
+        val approved = (voucherRepository.approveOrderAndGenerateTickets(validOrder.id) as AuthResult.Success).data
+        assertEquals("NORTH_WIFI", approved.hotspotHeaderName)
+
+        val ordersA = voucherRepository.observeOrdersForReseller(resellerA.id).first()
+        val monthly = VoucherRepository.computeMonthlySummary(ordersA, MonthYearKey.current())
+        assertEquals(4, monthly.ticketsBought)
+        assertEquals(260.0, monthly.grossSales, 0.01)
+        assertEquals(52.0, monthly.resellerCommission, 0.01)
+        assertEquals("₱65 - 3 Days Super", monthly.promoBreakdown.first().promoTitle)
+
+        // Delete promo removes only that promo from Brgy. Northside
+        voucherRepository.deletePromo(editedPromo.id)
+        val promosAAfterDelete = voucherRepository.observePromosForBarangay(brgyA.id).first()
+        assertEquals(2, promosAAfterDelete.size)
+    }
+
+    @Test
+    fun `order submission requires receipt screenshot and reseller can edit info and password`() = runTest {
+        voucherRepository.ensureDefaultsSeeded()
+
+        val barangays = voucherRepository.allBarangaysFlow.first()
+        val firstBarangay = barangays[0]
+
+        val code1 = (authRepository.generateActivationCodes(
+            count = 1,
+            presetCommissionRate = 15.0,
+            barangayId = firstBarangay.id,
+            originBarangay = firstBarangay.originLabel
+        ) as AuthResult.Success).data.first().code
+        val code2 = (authRepository.generateActivationCodes(
+            count = 1,
+            presetCommissionRate = 15.0,
+            barangayId = firstBarangay.id,
+            originBarangay = firstBarangay.originLabel
+        ) as AuthResult.Success).data.first().code
+
+        val reseller = (authRepository.registerReseller(
+            fullName = "Carla Mendoza",
+            mobileNumber = "09172223333",
+            password = "oldPass123",
+            activationCode = code1
+        ) as AuthResult.Success).data
+
+        // Second reseller to test mobile conflict validation
+        authRepository.registerReseller(
+            fullName = "Other Reseller",
+            mobileNumber = "09174445555",
+            password = "pass1234",
+            activationCode = code2
+        )
+
+        val promo = voucherRepository.observeActivePromosForBarangay(firstBarangay.id).first().first()
+
+        // Missing or blank receipt screenshot must be blocked
+        val missingReceipt = voucherRepository.submitOrder(
+            resellerId = reseller.id,
+            promoId = promo.id,
+            quantity = 5,
+            receiptImagePath = null
+        )
+        assertTrue(missingReceipt is AuthResult.Error)
+
+        val blankReceipt = voucherRepository.submitOrder(
+            resellerId = reseller.id,
+            promoId = promo.id,
+            quantity = 5,
+            receiptImagePath = "   "
+        )
+        assertTrue(blankReceipt is AuthResult.Error)
+
+        // Attached receipt screenshot allows submission without any GCash ref number
+        val receiptPath = createSampleReceiptPath("receipt_gcash_carla.png")
+        val submitted = (voucherRepository.submitOrder(
+            resellerId = reseller.id,
+            promoId = promo.id,
+            quantity = 5,
+            receiptImagePath = receiptPath
+        ) as AuthResult.Success).data
+        assertEquals("", submitted.gcashRefNumber)
+        assertEquals(receiptPath, submitted.receiptImagePath)
+        assertEquals(VoucherOrderEntity.STATUS_PENDING, submitted.status)
+
+        // Duplicate mobile must fail
+        val duplicateMobile = authRepository.updateResellerInfo(
+            resellerId = reseller.id,
+            fullName = "Carla Updated",
+            mobileNumber = "09174445555"
+        )
+        assertTrue(duplicateMobile is AuthResult.Error)
+
+        // Valid info update changes only name and mobile while keeping barangay and commission locked
+        val updatedInfo = (authRepository.updateResellerInfo(
+            resellerId = reseller.id,
+            fullName = "Carla M. Reyes",
+            mobileNumber = "09176667777"
+        ) as AuthResult.Success).data
+        assertEquals("Carla M. Reyes", updatedInfo.fullName)
+        assertEquals("09176667777", updatedInfo.mobileNumber)
+        assertEquals(firstBarangay.id, updatedInfo.barangayId)
+        assertEquals(firstBarangay.originLabel, updatedInfo.originBarangay)
+        assertEquals(15.0, updatedInfo.commissionRate, 0.001)
+
+        // Wrong current password & mismatched confirmation fail
+        val wrongCurrent = authRepository.updateResellerPassword(
+            resellerId = reseller.id,
+            currentPassword = "wrongPassword",
+            newPassword = "newPass456",
+            confirmPassword = "newPass456"
+        )
+        assertTrue(wrongCurrent is AuthResult.Error)
+
+        val mismatchConfirm = authRepository.updateResellerPassword(
+            resellerId = reseller.id,
+            currentPassword = "oldPass123",
+            newPassword = "newPass456",
+            confirmPassword = "differentPass"
+        )
+        assertTrue(mismatchConfirm is AuthResult.Error)
+
+        // Valid password update switches login password
+        val updatedPassword = authRepository.updateResellerPassword(
+            resellerId = reseller.id,
+            currentPassword = "oldPass123",
+            newPassword = "newPass456",
+            confirmPassword = "newPass456"
+        )
+        assertTrue(updatedPassword is AuthResult.Success)
+
+        assertTrue(authRepository.loginReseller("09176667777", "oldPass123") is AuthResult.Error)
+        assertTrue(authRepository.loginReseller("09176667777", "newPass456") is AuthResult.Success)
+    }
+
+    @Test
+    fun `admin can remove or delete a reseller from a barangay`() = runTest {
+        voucherRepository.ensureDefaultsSeeded()
+
+        val barangay = voucherRepository.allBarangaysFlow.first().first()
+        val promo = voucherRepository.observeActivePromosForBarangay(barangay.id).first().first()
+        val resellersBefore = voucherRepository.observeResellersForBarangay(barangay.id).first()
+        val target = resellersBefore.first()
+
+        // Create a pending order for target reseller
+        val pendingOrder = (voucherRepository.submitOrder(
+            resellerId = target.id,
+            promoId = promo.id,
+            quantity = 3,
+            receiptImagePath = createSampleReceiptPath("receipt_remove_reseller.jpg")
+        ) as AuthResult.Success).data
+
+        val deleteResult = voucherRepository.deleteReseller(target.id)
+        assertTrue(deleteResult is AuthResult.Success)
+
+        val resellersAfter = voucherRepository.observeResellersForBarangay(barangay.id).first()
+        assertFalse(resellersAfter.any { it.id == target.id })
+
+        // Pending order for deleted reseller is removed, while historical approved orders stay for barangay reports
+        assertEquals(null, database.voucherOrderDao().getOrderById(pendingOrder.id))
+        val barangayApproved = voucherRepository.observeOrdersForBarangay(barangay.id).first()
+            .filter { it.resellerId == target.id && it.status == VoucherOrderEntity.STATUS_APPROVED }
+        assertTrue(barangayApproved.isNotEmpty())
+    }
+
+    @Test
+    fun `reseller multi-item batch order submits combined summary pushes per-profile vouchers and aggregates monthly report`() = runTest {
+        voucherRepository.ensureDefaultsSeeded()
+
+        val barangay = voucherRepository.allBarangaysFlow.first().first()
+        val promos = voucherRepository.observeActivePromosForBarangay(barangay.id).first()
+        val promo10 = promos.firstOrNull { it.price == 10.0 } ?: promos[0]
+        val promo20 = promos.firstOrNull { it.price == 20.0 } ?: promos[1]
+
+        val activationCode = (authRepository.generateActivationCodes(
+            count = 1,
+            presetCommissionRate = 10.0,
+            barangayId = barangay.id,
+            originBarangay = barangay.originLabel
+        ) as AuthResult.Success).data.first().code
+        val batchReseller = (authRepository.registerReseller(
+            fullName = "Marco Polo",
+            mobileNumber = "09178889900",
+            password = "secret123",
+            activationCode = activationCode
+        ) as AuthResult.Success).data
+
+        val receiptPath = createSampleReceiptPath("receipt_batch_combo.png")
+
+        // Empty cart must fail
+        val emptyCart = voucherRepository.submitBatchOrder(
+            resellerId = batchReseller.id,
+            items = listOf(CartItemRequest(promo10.id, 0), CartItemRequest(promo20.id, 0)),
+            receiptImagePath = receiptPath
+        )
+        assertTrue(emptyCart is AuthResult.Error)
+
+        // Multi-item cart submission (10x promo10 + 10x promo20) with single receipt
+        val submittedBatch = (voucherRepository.submitBatchOrder(
+            resellerId = batchReseller.id,
+            items = listOf(
+                CartItemRequest(promo10.id, 10),
+                CartItemRequest(promo20.id, 10)
+            ),
+            receiptImagePath = receiptPath
+        ) as AuthResult.Success).data
+
+        assertEquals(VoucherOrderEntity.STATUS_PENDING, submittedBatch.status)
+        assertEquals(20, submittedBatch.quantity)
+        val expectedGross = (promo10.price * 10) + (promo20.price * 10)
+        val expectedDiscount = VoucherRepository.roundCurrency(expectedGross * 0.10)
+        val expectedNet = VoucherRepository.roundCurrency(expectedGross - expectedDiscount)
+        assertEquals(expectedGross, submittedBatch.totalPrice, 0.01)
+        assertEquals(expectedDiscount, submittedBatch.discountAmount, 0.01)
+        assertEquals(expectedNet, submittedBatch.netAmountToPay, 0.01)
+        assertTrue(submittedBatch.isMultiItemBatch())
+        assertTrue(submittedBatch.itemizedSummaryText().contains("Total: 20 pcs"))
+
+        // Approve order -> pushes 10 codes with promo10 profile and 10 codes with promo20 profile
+        fakeMikrotikClient.createdUsers.clear()
+        val approvedBatch = (voucherRepository.approveOrderAndGenerateTickets(submittedBatch.id) as AuthResult.Success).data
+        assertEquals(VoucherOrderEntity.STATUS_APPROVED, approvedBatch.status)
+        assertEquals(20, approvedBatch.codesList().distinct().size)
+        assertEquals(20, fakeMikrotikClient.createdUsers.size)
+        assertEquals(10, fakeMikrotikClient.createdUsers.count { it.profile == promo10.mikrotikProfile })
+        assertEquals(10, fakeMikrotikClient.createdUsers.count { it.profile == promo20.mikrotikProfile })
+        assertEquals(1, fakeMikrotikClient.createdUsers.map { it.comment }.distinct().size)
+
+        // Mixed-price voucher stubs export properly
+        val stubEntries = approvedBatch.stubEntries()
+        assertEquals(20, stubEntries.size)
+        assertEquals(10, stubEntries.count { it.unitPrice == promo10.price })
+        assertEquals(10, stubEntries.count { it.unitPrice == promo20.price })
+
+        val html = StorageHelper.formatPrintableHtml(approvedBatch)
+        assertTrue(html.contains("PHP ${"%.2f".format(Locale.US, promo10.price)}"))
+        assertTrue(html.contains("PHP ${"%.2f".format(Locale.US, promo20.price)}"))
+
+        // Monthly report aggregates both promos cleanly
+        val resellerOrders = voucherRepository.observeOrdersForReseller(batchReseller.id).first()
+        val summary = VoucherRepository.computeMonthlySummary(resellerOrders, MonthYearKey.current())
+        assertEquals(20, summary.ticketsBought)
+        assertEquals(expectedGross, summary.grossSales, 0.01)
+        assertEquals(expectedDiscount, summary.resellerCommission, 0.01)
+        assertEquals(2, summary.promoBreakdown.size)
+        val firstBreakdown = summary.promoBreakdown.first { it.unitPrice == promo10.price }
+        val secondBreakdown = summary.promoBreakdown.first { it.unitPrice == promo20.price }
+        assertEquals(10, firstBreakdown.ticketsCount)
+        assertEquals(10, secondBreakdown.ticketsCount)
+    }
+
+    @Test
+    fun `printable voucher sheet exports 4-column pdf and png and thermal printer builds 58mm and 80mm escpos bytes`() = runTest {
+        voucherRepository.ensureDefaultsSeeded()
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        val barangay = voucherRepository.allBarangaysFlow.first().first()
+        val promo = voucherRepository.observeActivePromosForBarangay(barangay.id).first().first()
+        val activationCode = (authRepository.generateActivationCodes(
+            count = 1,
+            presetCommissionRate = 10.0,
+            barangayId = barangay.id,
+            originBarangay = barangay.originLabel
+        ) as AuthResult.Success).data.first().code
+        val reseller = (authRepository.registerReseller(
+            fullName = "Print Reseller",
+            mobileNumber = "09175551122",
+            password = "pass1234",
+            activationCode = activationCode
+        ) as AuthResult.Success).data
+
+        val submitted = (voucherRepository.submitBatchOrder(
+            resellerId = reseller.id,
+            items = listOf(CartItemRequest(promo.id, 6)),
+            receiptImagePath = createSampleReceiptPath("receipt_print_test.png")
+        ) as AuthResult.Success).data
+        val approved = (voucherRepository.approveOrderAndGenerateTickets(submitted.id) as AuthResult.Success).data
+
+        // 1. 4-Column Printable HTML, PDF, and PNG Grid Sheet
+        val html = StorageHelper.formatPrintableHtml(approved)
+        assertTrue(html.contains("repeat(4, 1fr)"))
+        assertTrue(html.contains("Connect WiFi"))
+        assertTrue(html.contains(barangay.originLabel))
+
+        val pdfBytes = StorageHelper.buildPureKotlinVoucherPdfBytes(approved)
+        val pdfText = String(pdfBytes, Charsets.ISO_8859_1)
+        assertTrue(pdfText.startsWith("%PDF-1.4"))
+        assertTrue(pdfText.contains("Connect WiFi -> Open browser"))
+        assertTrue(pdfText.contains(approved.codesList().first()))
+
+        val pdfExport = StorageHelper.exportVoucherSheet(
+            context = context,
+            order = approved,
+            format = StorageHelper.SheetExportFormat.PDF
+        ).getOrThrow()
+        assertTrue(pdfExport.shareablePdfFile.exists())
+        assertTrue(pdfExport.shareablePdfFile.length() > 100L)
+
+        val pngExport = StorageHelper.exportVoucherSheet(
+            context = context,
+            order = approved,
+            format = StorageHelper.SheetExportFormat.PNG
+        ).getOrThrow()
+        val pngFile = pngExport.shareablePngFile
+        assertNotNull(pngFile)
+        assertTrue(pngFile!!.exists())
+        assertTrue(pngFile.length() > 500L)
+
+        // 2. 58mm & 80mm ESC/POS Thermal Receipt Output
+        val bytes58 = EscPosThermalPrinter.buildOrderThermalBytes(approved, ThermalPaperWidth.MM_58)
+        assertEquals(0x1B.toByte(), bytes58[0])
+        assertEquals(0x40.toByte(), bytes58[1])
+        val text58 = String(bytes58, Charsets.US_ASCII)
+        assertTrue(text58.contains("-".repeat(32)))
+        assertTrue(text58.contains("VOUCHER CODE"))
+        assertTrue(text58.contains(approved.codesList().first()))
+        assertTrue(text58.contains("Connect WiFi -> Open browser"))
+
+        val bytes80 = EscPosThermalPrinter.buildOrderThermalBytes(approved, ThermalPaperWidth.MM_80)
+        val text80 = String(bytes80, Charsets.US_ASCII)
+        assertTrue(text80.contains("-".repeat(48)))
+
+        val testBytes = EscPosThermalPrinter.buildTestPrintBytes(
+            paperWidth = ThermalPaperWidth.MM_58,
+            hotspotHeader = barangay.hotspotHeaderName,
+            printerName = "MPT-II"
+        )
+        val testText = String(testBytes, Charsets.US_ASCII)
+        assertTrue(testText.contains("THERMAL PRINTER TEST"))
+        assertTrue(testText.contains("TEST-8899"))
     }
 }

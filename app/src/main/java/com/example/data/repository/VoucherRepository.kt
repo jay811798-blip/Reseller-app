@@ -2,7 +2,10 @@ package com.example.data.repository
 
 import androidx.room.withTransaction
 import com.example.data.local.AppDatabase
+import com.example.data.local.entity.ActivationCodeEntity
 import com.example.data.local.entity.AdminSettingsEntity
+import com.example.data.local.entity.BarangayEntity
+import com.example.data.local.entity.OrderLineItem
 import com.example.data.local.entity.ResellerEntity
 import com.example.data.local.entity.TicketPromoEntity
 import com.example.data.local.entity.VoucherOrderEntity
@@ -10,8 +13,10 @@ import com.example.data.remote.MikrotikClient
 import com.example.data.remote.MikrotikResult
 import com.example.data.remote.MikrotikSystemInfo
 import com.example.data.remote.OkHttpMikrotikClient
+import com.example.security.PasswordHasher
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToLong
@@ -21,6 +26,85 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+data class MonthYearKey(
+    val year: Int,
+    val monthZeroBased: Int
+) {
+    fun label(): String {
+        val cal = Calendar.getInstance().apply {
+            set(Calendar.YEAR, year)
+            set(Calendar.MONTH, monthZeroBased)
+            set(Calendar.DAY_OF_MONTH, 1)
+        }
+        return SimpleDateFormat("MMMM yyyy", Locale.US).format(cal.time)
+    }
+
+    fun matches(timestampMillis: Long): Boolean {
+        val cal = Calendar.getInstance().apply { timeInMillis = timestampMillis }
+        return cal.get(Calendar.YEAR) == year && cal.get(Calendar.MONTH) == monthZeroBased
+    }
+
+    fun previous(): MonthYearKey {
+        return if (monthZeroBased == 0) {
+            MonthYearKey(year - 1, 11)
+        } else {
+            MonthYearKey(year, monthZeroBased - 1)
+        }
+    }
+
+    fun next(): MonthYearKey {
+        return if (monthZeroBased == 11) {
+            MonthYearKey(year + 1, 0)
+        } else {
+            MonthYearKey(year, monthZeroBased + 1)
+        }
+    }
+
+    companion object {
+        fun current(): MonthYearKey {
+            val cal = Calendar.getInstance()
+            return MonthYearKey(
+                year = cal.get(Calendar.YEAR),
+                monthZeroBased = cal.get(Calendar.MONTH)
+            )
+        }
+    }
+}
+
+data class PromoMonthlyBreakdown(
+    val promoTitle: String,
+    val unitPrice: Double,
+    val batchCount: Int,
+    val ticketsCount: Int,
+    val redeemedCount: Int,
+    val grossSales: Double,
+    val resellerCommission: Double,
+    val netAdminShare: Double
+)
+
+data class MonthlySummaryStats(
+    val ticketsBought: Int,
+    val ticketsRedeemed: Int,
+    val ticketsRemaining: Int,
+    val grossSales: Double,
+    val resellerCommission: Double,
+    val netAdminShare: Double,
+    val approvedOrderCount: Int,
+    val promoBreakdown: List<PromoMonthlyBreakdown> = emptyList()
+)
+
+data class PromoDraft(
+    val title: String,
+    val price: Double,
+    val mikrotikProfile: String,
+    val isActive: Boolean = true
+)
+
+data class CartItemRequest(
+    val promoId: Long,
+    val quantity: Int
+)
+
 class VoucherRepository(
     private val database: AppDatabase,
     private val mikrotikClient: MikrotikClient = OkHttpMikrotikClient()
@@ -29,6 +113,8 @@ class VoucherRepository(
     private val ticketPromoDao = database.ticketPromoDao()
     private val resellerDao = database.resellerDao()
     private val voucherOrderDao = database.voucherOrderDao()
+    private val barangayDao = database.barangayDao()
+    private val activationCodeDao = database.activationCodeDao()
     private val seedMutex = Mutex()
     private val secureRandom = SecureRandom()
 
@@ -37,6 +123,22 @@ class VoucherRepository(
     val activePromosFlow: Flow<List<TicketPromoEntity>> = ticketPromoDao.observeActivePromos()
     val allResellersFlow: Flow<List<ResellerEntity>> = resellerDao.observeAllResellers()
     val allOrdersFlow: Flow<List<VoucherOrderEntity>> = voucherOrderDao.observeAllOrders()
+    val allBarangaysFlow: Flow<List<BarangayEntity>> = barangayDao.observeAllBarangays()
+
+    fun observeBarangay(barangayId: Long): Flow<BarangayEntity?> =
+        barangayDao.observeBarangayById(barangayId)
+
+    fun observePromosForBarangay(barangayId: Long): Flow<List<TicketPromoEntity>> =
+        ticketPromoDao.observePromosForBarangay(barangayId)
+
+    fun observeActivePromosForBarangay(barangayId: Long): Flow<List<TicketPromoEntity>> =
+        ticketPromoDao.observeActivePromosForBarangay(barangayId)
+
+    fun observeResellersForBarangay(barangayId: Long): Flow<List<ResellerEntity>> =
+        resellerDao.observeResellersForBarangay(barangayId)
+
+    fun observeOrdersForBarangay(barangayId: Long): Flow<List<VoucherOrderEntity>> =
+        voucherOrderDao.observeOrdersForBarangay(barangayId)
 
     fun observeOrdersForReseller(resellerId: Long): Flow<List<VoucherOrderEntity>> =
         voucherOrderDao.observeOrdersForReseller(resellerId)
@@ -47,34 +149,616 @@ class VoucherRepository(
     suspend fun ensureDefaultsSeeded() {
         withContext(Dispatchers.IO) {
             seedMutex.withLock {
-                val settings = adminSettingsDao.getSettings()
+                var settings = adminSettingsDao.getSettings()
                 if (settings == null) {
-                    val hasExistingPromos = ticketPromoDao.getCount() > 0
-                    if (!hasExistingPromos) {
+                    if (ticketPromoDao.getGlobalFallbackCount() == 0) {
                         ticketPromoDao.insertAll(defaultPromos())
                     }
-                    adminSettingsDao.upsertSettings(
-                        AdminSettingsEntity(
-                            id = 1,
-                            gcashAccountName = "",
-                            gcashNumber = "",
-                            gcashQrImagePath = null,
+                    settings = AdminSettingsEntity(
+                        id = 1,
+                        gcashAccountName = "SanRamon Hotspot Admin",
+                        gcashNumber = "09171234567",
+                        gcashQrImagePath = null,
+                        defaultPromosSeeded = true,
+                        sampleBarangaysSeeded = false,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                    adminSettingsDao.upsertSettings(settings)
+                } else {
+                    if (ticketPromoDao.getGlobalFallbackCount() == 0) {
+                        ticketPromoDao.insertAll(defaultPromos())
+                    }
+                    if (!settings.defaultPromosSeeded) {
+                        settings = settings.copy(
                             defaultPromosSeeded = true,
                             updatedAt = System.currentTimeMillis()
                         )
-                    )
-                } else if (!settings.defaultPromosSeeded) {
-                    if (ticketPromoDao.getCount() == 0) {
-                        ticketPromoDao.insertAll(defaultPromos())
+                        adminSettingsDao.upsertSettings(settings)
                     }
+                }
+
+                if (!settings.sampleBarangaysSeeded && barangayDao.getCount() == 0) {
+                    seedSampleBarangayEcosystem()
                     adminSettingsDao.upsertSettings(
                         settings.copy(
-                            defaultPromosSeeded = true,
+                            sampleBarangaysSeeded = true,
                             updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                } else {
+                    // Backfill per-barangay promos for any existing barangays (e.g., after DB migration v5 -> v6)
+                    val existingBarangays = barangayDao.getAllBarangays()
+                    existingBarangays.forEachIndexed { index, barangay ->
+                        if (ticketPromoDao.getCountForBarangay(barangay.id) == 0) {
+                            ticketPromoDao.insertAll(samplePromosForBarangay(barangay.id, index))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun seedSampleBarangayEcosystem() {
+        val now = System.currentTimeMillis()
+        if (ticketPromoDao.getGlobalFallbackCount() == 0) {
+            ticketPromoDao.insertAll(defaultPromos())
+        }
+
+        val barangaySpecs = listOf(
+            SampleBarangaySpec(
+                name = "Brgy. Mapesay",
+                remoteHostPort = "tunnel2.mozitechsvc.com:53760",
+                apiMode = BarangayEntity.API_MODE_ROUTEROS_8728,
+                apiUsername = "voucher_hex",
+                hotspotServer = "all",
+                hotspotHeaderName = "R_WIFI",
+                status = BarangayEntity.STATUS_ONLINE,
+                statusMessage = "Connected to MikroTik hEX (RouterOS 7.15.3)",
+                resellers = listOf(
+                    Triple("Mahin Reyes", "09178001001", 20.0),
+                    Triple("Carlo Mendoza", "09178001002", 15.0),
+                    Triple("Liza Dizon", "09178001003", 20.0)
+                )
+            ),
+            SampleBarangaySpec(
+                name = "Brgy. San Ramon",
+                remoteHostPort = "tunnel1.mozitechsvc.com:53710",
+                apiMode = BarangayEntity.API_MODE_REST,
+                apiUsername = "admin",
+                hotspotServer = "hotspot1",
+                hotspotHeaderName = "SanRamon",
+                status = BarangayEntity.STATUS_ONLINE,
+                statusMessage = "Connected to MikroTik hEX S (RouterOS 7.14.2)",
+                resellers = listOf(
+                    Triple("Elena Bautista", "09178001004", 20.0),
+                    Triple("Mark Villanueva", "09178001005", 15.0),
+                    Triple("Grace Navarro", "09178001006", 25.0)
+                )
+            ),
+            SampleBarangaySpec(
+                name = "Brgy. Poblacion",
+                remoteHostPort = "10.10.10.1:8728",
+                apiMode = BarangayEntity.API_MODE_ROUTEROS_8728,
+                apiUsername = "voucher_hex",
+                hotspotServer = "all",
+                hotspotHeaderName = "POBLACION_NET",
+                status = BarangayEntity.STATUS_ONLINE,
+                statusMessage = "Connected via WireGuard VPN (RouterOS 7.16)",
+                resellers = listOf(
+                    Triple("Rico Fernandez", "09178001007", 20.0),
+                    Triple("Joy Castro", "09178001008", 18.0),
+                    Triple("Dennis Ramos", "09178001009", 15.0)
+                )
+            ),
+            SampleBarangaySpec(
+                name = "Brgy. Mabini",
+                remoteHostPort = "tunnel3.mozitechsvc.com:53802",
+                apiMode = BarangayEntity.API_MODE_ROUTEROS_8728,
+                apiUsername = "voucher_hex",
+                hotspotServer = "hotspot1",
+                hotspotHeaderName = "MABINI_WIFI",
+                status = BarangayEntity.STATUS_ONLINE,
+                statusMessage = "Connected to MikroTik RB750Gr3 (RouterOS 7.13)",
+                resellers = listOf(
+                    Triple("Paolo Aquino", "09178001010", 20.0),
+                    Triple("Nica Torres", "09178001011", 15.0)
+                )
+            ),
+            SampleBarangaySpec(
+                name = "Brgy. Rizal",
+                remoteHostPort = "10.10.20.1:8728",
+                apiMode = BarangayEntity.API_MODE_ROUTEROS_8728,
+                apiUsername = "api_rizal",
+                hotspotServer = "all",
+                hotspotHeaderName = "RIZAL_HOTSPOT",
+                status = BarangayEntity.STATUS_OFFLINE,
+                statusMessage = "Timeout reaching 10.10.20.1:8728 (power outage reported)",
+                resellers = listOf(
+                    Triple("Tessa Morales", "09178001012", 20.0),
+                    Triple("Kevin Ocampo", "09178001013", 15.0)
+                )
+            ),
+            SampleBarangaySpec(
+                name = "Brgy. Del Pilar",
+                remoteHostPort = "tunnel4.mozitechsvc.com:53844",
+                apiMode = BarangayEntity.API_MODE_REST,
+                apiUsername = "voucher_hex",
+                hotspotServer = "all",
+                hotspotHeaderName = "DELPILAR_WIFI",
+                status = BarangayEntity.STATUS_ONLINE,
+                statusMessage = "Connected to MikroTik hEX (RouterOS 7.15.1)",
+                resellers = listOf(
+                    Triple("Noel Soriano", "09178001014", 20.0),
+                    Triple("Bea Pangilinan", "09178001015", 20.0),
+                    Triple("Jeric Flores", "09178001016", 15.0)
+                )
+            ),
+            SampleBarangaySpec(
+                name = "Brgy. Bonifacio",
+                remoteHostPort = "192.168.88.1:8728",
+                apiMode = BarangayEntity.API_MODE_ROUTEROS_8728,
+                apiUsername = "admin",
+                hotspotServer = "hotspot1",
+                hotspotHeaderName = "BONI_NET",
+                status = BarangayEntity.STATUS_ONLINE,
+                statusMessage = "Connected on local LAN (RouterOS 7.14)",
+                resellers = listOf(
+                    Triple("Cherry Lim", "09178001017", 25.0),
+                    Triple("Aldrin Sy", "09178001018", 20.0)
+                )
+            ),
+            SampleBarangaySpec(
+                name = "Brgy. Bagong Silang",
+                remoteHostPort = "tunnel5.mozitechsvc.com:53915",
+                apiMode = BarangayEntity.API_MODE_ROUTEROS_8728,
+                apiUsername = "voucher_hex",
+                hotspotServer = "all",
+                hotspotHeaderName = "BSILANG_WIFI",
+                status = BarangayEntity.STATUS_ONLINE,
+                statusMessage = "Connected to MikroTik hEX (RouterOS 7.15.3)",
+                resellers = listOf(
+                    Triple("Danilo Perez", "09178001019", 20.0),
+                    Triple("Hazel Garcia", "09178001020", 15.0),
+                    Triple("Ruel Mercado", "09178001021", 20.0)
+                )
+            ),
+            SampleBarangaySpec(
+                name = "Brgy. Santa Cruz",
+                remoteHostPort = "10.10.30.1:8728",
+                apiMode = BarangayEntity.API_MODE_REST,
+                apiUsername = "voucher_hex",
+                hotspotServer = "hotspot1",
+                hotspotHeaderName = "STACRUZ_NET",
+                status = BarangayEntity.STATUS_OFFLINE,
+                statusMessage = "Tunnel endpoint unreachable (last seen 2h ago)",
+                resellers = listOf(
+                    Triple("Mina Velasco", "09178001022", 18.0),
+                    Triple("Bryan Tan", "09178001023", 15.0)
+                )
+            ),
+            SampleBarangaySpec(
+                name = "Brgy. Maligaya",
+                remoteHostPort = "tunnel6.mozitechsvc.com:53988",
+                apiMode = BarangayEntity.API_MODE_ROUTEROS_8728,
+                apiUsername = "voucher_hex",
+                hotspotServer = "all",
+                hotspotHeaderName = "MALIGAYA_WIFI",
+                status = BarangayEntity.STATUS_ONLINE,
+                statusMessage = "Connected to MikroTik hEX (RouterOS 7.16)",
+                resellers = listOf(
+                    Triple("Arnel Domingo", "09178001024", 20.0),
+                    Triple("Sheila Pascual", "09178001025", 20.0),
+                    Triple("Vince Salazar", "09178001026", 15.0)
+                )
+            )
+        )
+
+        val sharedSamplePasswordHash = PasswordHasher.hash("demo1234")
+        val dayMillis = 24L * 60L * 60L * 1000L
+        val prevMonthTimestamp = Calendar.getInstance().apply {
+            add(Calendar.MONTH, -1)
+            set(Calendar.DAY_OF_MONTH, 14)
+        }.timeInMillis
+
+        val sampleCodesToInsert = mutableListOf<ActivationCodeEntity>()
+        val sampleOrdersToInsert = mutableListOf<VoucherOrderEntity>()
+        var orderSeq = 290L
+
+        barangaySpecs.forEachIndexed { bIndex, spec ->
+            val barangayId = barangayDao.insertBarangay(
+                BarangayEntity(
+                    name = spec.name,
+                    originLabel = spec.name,
+                    remoteHostPort = spec.remoteHostPort,
+                    apiMode = spec.apiMode,
+                    apiUsername = spec.apiUsername,
+                    apiPassword = "",
+                    hotspotServer = spec.hotspotServer,
+                    hotspotHeaderName = spec.hotspotHeaderName,
+                    voucherCodeLength = 6,
+                    voucherCodeCharset = AdminSettingsEntity.CHARSET_UPPER_ALPHANUMERIC,
+                    connectionStatus = spec.status,
+                    lastConnectionMessage = spec.statusMessage,
+                    lastTestedAt = now - (bIndex + 1) * 900_000L,
+                    createdAt = now - 35L * dayMillis
+                )
+            )
+
+            // Seed per-barangay ticket prices & MikroTik profiles for this barangay
+            ticketPromoDao.insertAll(samplePromosForBarangay(barangayId, bIndex))
+            val barangayPromos = ticketPromoDao.getPromosForBarangay(barangayId)
+            val promo10 = barangayPromos.firstOrNull { it.price in 8.0..15.0 } ?: barangayPromos.first()
+            val promo20 = barangayPromos.firstOrNull { it.price in 16.0..35.0 } ?: barangayPromos.first()
+            val promo50 = barangayPromos.firstOrNull { it.price > 35.0 } ?: barangayPromos.last()
+
+            // 1 unused + 1 used activation code per barangay for origin logging
+            val unusedCode = "RES-${spec.name.filter { it.isLetter() }.takeLast(2).uppercase()}${10 + bIndex}"
+            sampleCodesToInsert.add(
+                ActivationCodeEntity(
+                    code = unusedCode,
+                    isUsed = false,
+                    presetCommissionRate = 20.0,
+                    barangayId = barangayId,
+                    originBarangay = spec.name,
+                    createdBy = "Admin",
+                    createdAt = now - (bIndex + 1) * 3_600_000L
+                )
+            )
+
+            spec.resellers.forEachIndexed { rIndex, (resellerName, mobile, commission) ->
+                val resellerId = resellerDao.insertReseller(
+                    ResellerEntity(
+                        fullName = resellerName,
+                        mobileNumber = mobile,
+                        passwordHash = sharedSamplePasswordHash,
+                        commissionRate = commission,
+                        barangayId = barangayId,
+                        originBarangay = spec.name,
+                        createdAt = now - 30L * dayMillis
+                    )
+                )
+
+                if (rIndex == 0) {
+                    val usedCode = "RES-${spec.name.filter { it.isLetter() }.take(2).uppercase()}${50 + bIndex}"
+                    sampleCodesToInsert.add(
+                        ActivationCodeEntity(
+                            code = usedCode,
+                            isUsed = true,
+                            presetCommissionRate = commission,
+                            barangayId = barangayId,
+                            originBarangay = spec.name,
+                            createdBy = "Admin",
+                            createdAt = now - 25L * dayMillis,
+                            usedByResellerId = resellerId,
+                            usedByResellerName = resellerName,
+                            usedByMobileNumber = mobile,
+                            usedAt = now - 24L * dayMillis
+                        )
+                    )
+                }
+
+                // Current month approved batch
+                val curPromo = when ((bIndex + rIndex) % 3) {
+                    0 -> promo10
+                    1 -> promo20
+                    else -> promo50
+                }
+                val curQty = if (rIndex == 0) 30 else 20
+                val curRedeemed = (curQty * 0.72).toInt().coerceAtLeast(1)
+                val curPricing = calculatePricing(curPromo.price, curQty, commission)
+                val curCreatedAt = now - ((rIndex + 1) * dayMillis)
+                val curSeq = ++orderSeq
+                val curCodes = (1..curQty).map { idx ->
+                    buildSampleCode(bIndex, rIndex, idx)
+                }.joinToString("\n")
+                sampleOrdersToInsert.add(
+                    VoucherOrderEntity(
+                        resellerId = resellerId,
+                        resellerName = resellerName,
+                        resellerMobileNumber = mobile,
+                        barangayId = barangayId,
+                        originBarangay = spec.name,
+                        promoId = curPromo.id,
+                        promoTitle = formatPromoLabel(curPromo.price, curPromo.title),
+                        mikrotikProfile = curPromo.mikrotikProfile,
+                        unitPrice = curPromo.price,
+                        quantity = curQty,
+                        redeemedCount = curRedeemed,
+                        totalPrice = curPricing.totalPrice,
+                        commissionPercent = commission,
+                        discountAmount = curPricing.discountAmount,
+                        netAmountToPay = curPricing.netAmountToPay,
+                        gcashRefNumber = "901288${1000 + curSeq}",
+                        status = VoucherOrderEntity.STATUS_APPROVED,
+                        generatedCodes = curCodes,
+                        mikrotikComment = formatMikhmonComment(curSeq, resellerName, curCreatedAt),
+                        hotspotHeaderName = spec.hotspotHeaderName,
+                        createdAt = curCreatedAt,
+                        approvedAt = curCreatedAt + 600_000L
+                    )
+                )
+
+                // Previous month approved batch for first reseller in each barangay (so month switch works cleanly)
+                if (rIndex == 0) {
+                    val prevQty = 25
+                    val prevPricing = calculatePricing(promo20.price, prevQty, commission)
+                    val prevSeq = ++orderSeq
+                    sampleOrdersToInsert.add(
+                        VoucherOrderEntity(
+                            resellerId = resellerId,
+                            resellerName = resellerName,
+                            resellerMobileNumber = mobile,
+                            barangayId = barangayId,
+                            originBarangay = spec.name,
+                            promoId = promo20.id,
+                            promoTitle = formatPromoLabel(promo20.price, promo20.title),
+                            mikrotikProfile = promo20.mikrotikProfile,
+                            unitPrice = promo20.price,
+                            quantity = prevQty,
+                            redeemedCount = prevQty,
+                            totalPrice = prevPricing.totalPrice,
+                            commissionPercent = commission,
+                            discountAmount = prevPricing.discountAmount,
+                            netAmountToPay = prevPricing.netAmountToPay,
+                            gcashRefNumber = "880199${1000 + prevSeq}",
+                            status = VoucherOrderEntity.STATUS_APPROVED,
+                            generatedCodes = (1..prevQty).map { idx ->
+                                buildSampleCode(bIndex + 11, rIndex + 4, idx)
+                            }.joinToString("\n"),
+                            mikrotikComment = formatMikhmonComment(prevSeq, resellerName, prevMonthTimestamp),
+                            hotspotHeaderName = spec.hotspotHeaderName,
+                            createdAt = prevMonthTimestamp,
+                            approvedAt = prevMonthTimestamp + 900_000L
+                        )
+                    )
+                }
+
+                // 5 pending orders in Remote Approval Queue across first 5 online barangays
+                if (rIndex == 0 && bIndex in listOf(0, 1, 2, 3, 5)) {
+                    val pendingPromo = if (bIndex % 2 == 0) promo20 else promo10
+                    val pendingQty = 15 + (bIndex * 5)
+                    val pendingPricing = calculatePricing(pendingPromo.price, pendingQty, commission)
+                    sampleOrdersToInsert.add(
+                        VoucherOrderEntity(
+                            resellerId = resellerId,
+                            resellerName = resellerName,
+                            resellerMobileNumber = mobile,
+                            barangayId = barangayId,
+                            originBarangay = spec.name,
+                            promoId = pendingPromo.id,
+                            promoTitle = formatPromoLabel(pendingPromo.price, pendingPromo.title),
+                            mikrotikProfile = pendingPromo.mikrotikProfile,
+                            unitPrice = pendingPromo.price,
+                            quantity = pendingQty,
+                            redeemedCount = 0,
+                            totalPrice = pendingPricing.totalPrice,
+                            commissionPercent = commission,
+                            discountAmount = pendingPricing.discountAmount,
+                            netAmountToPay = pendingPricing.netAmountToPay,
+                            gcashRefNumber = "905577${200 + bIndex}",
+                            status = VoucherOrderEntity.STATUS_PENDING,
+                            generatedCodes = "",
+                            mikrotikComment = "",
+                            hotspotHeaderName = spec.hotspotHeaderName,
+                            createdAt = now - ((bIndex + 1) * 1_800_000L)
                         )
                     )
                 }
             }
+        }
+
+        if (sampleCodesToInsert.isNotEmpty() && activationCodeDao.getCount() == 0) {
+            activationCodeDao.insertAll(sampleCodesToInsert)
+        }
+        if (sampleOrdersToInsert.isNotEmpty() && voucherOrderDao.getCount() == 0) {
+            voucherOrderDao.insertAll(sampleOrdersToInsert)
+        }
+    }
+
+    private fun buildSampleCode(bIndex: Int, rIndex: Int, idx: Int): String {
+        val alpha = ALPHABET_UPPER_ALPHANUMERIC
+        val c1 = alpha[(bIndex * 7 + idx) % alpha.length]
+        val c2 = alpha[(rIndex * 11 + idx * 3) % alpha.length]
+        val c3 = alpha[(idx * 5 + bIndex) % alpha.length]
+        val c4 = alpha[(bIndex + rIndex + idx * 7) % alpha.length]
+        val c5 = alpha[(idx * 13 + 3) % alpha.length]
+        val c6 = alpha[(bIndex * 3 + rIndex + idx) % alpha.length]
+        return "$c1$c2$c3$c4$c5$c6"
+    }
+
+    private data class SampleBarangaySpec(
+        val name: String,
+        val remoteHostPort: String,
+        val apiMode: String,
+        val apiUsername: String,
+        val hotspotServer: String,
+        val hotspotHeaderName: String,
+        val status: String,
+        val statusMessage: String,
+        val resellers: List<Triple<String, String, Double>>
+    )
+
+    suspend fun addBarangay(
+        name: String,
+        remoteHostPort: String,
+        apiMode: String,
+        apiUsername: String,
+        apiPassword: String,
+        hotspotServer: String,
+        hotspotHeaderName: String,
+        voucherCodeLength: Int = BarangayEntity.DEFAULT_CODE_LENGTH,
+        initialPromos: List<PromoDraft>? = null
+    ): AuthResult<BarangayEntity> = withContext(Dispatchers.IO) {
+        val trimmedName = name.trim()
+        val trimmedHost = remoteHostPort.trim()
+        val trimmedUser = apiUsername.trim()
+        val trimmedHeader = hotspotHeaderName.trim().ifBlank { BarangayEntity.DEFAULT_HEADER_NAME }
+        val trimmedServer = hotspotServer.trim().ifBlank { BarangayEntity.DEFAULT_HOTSPOT_SERVER }
+
+        if (trimmedName.length < 2) {
+            return@withContext AuthResult.Error("Please enter a Barangay name (e.g., Brgy. Mapesay).")
+        }
+        if (!isValidHostPortForMode(trimmedHost, apiMode)) {
+            return@withContext AuthResult.Error("Enter a valid Remote Host / IP:Port (e.g., tunnel2.mozitechsvc.com:53760 or 10.10.10.1).")
+        }
+        if (trimmedUser.isEmpty()) {
+            return@withContext AuthResult.Error("Please enter the RouterOS API username.")
+        }
+
+        val normalizedPromos = initialPromos?.map { draft ->
+            val t = draft.title.trim()
+            val p = draft.mikrotikProfile.trim()
+            if (t.isEmpty()) {
+                return@withContext AuthResult.Error("Each ticket promo must have a duration/name.")
+            }
+            if (draft.price <= 0.0) {
+                return@withContext AuthResult.Error("Ticket promo \"$t\" price must be greater than zero.")
+            }
+            if (p.isEmpty()) {
+                return@withContext AuthResult.Error("Ticket promo \"$t\" must specify a MikroTik profile.")
+            }
+            draft.copy(title = t, price = roundCurrency(draft.price), mikrotikProfile = p)
+        }
+
+        val originLabel = if (trimmedName.startsWith("Brgy", ignoreCase = true)) {
+            trimmedName
+        } else {
+            "Brgy. $trimmedName"
+        }
+
+        val entity = BarangayEntity(
+            name = trimmedName,
+            originLabel = originLabel,
+            remoteHostPort = trimmedHost,
+            apiMode = apiMode,
+            apiUsername = trimmedUser,
+            apiPassword = apiPassword,
+            hotspotServer = trimmedServer,
+            hotspotHeaderName = trimmedHeader,
+            voucherCodeLength = voucherCodeLength.coerceIn(4, 12),
+            connectionStatus = BarangayEntity.STATUS_UNTESTED,
+            createdAt = System.currentTimeMillis()
+        )
+        val created = database.withTransaction {
+            val id = barangayDao.insertBarangay(entity)
+            val promosToInsert = if (normalizedPromos != null) {
+                normalizedPromos.map { draft ->
+                    TicketPromoEntity(
+                        barangayId = id,
+                        title = draft.title,
+                        price = draft.price,
+                        mikrotikProfile = draft.mikrotikProfile,
+                        isActive = draft.isActive
+                    )
+                }
+            } else {
+                defaultPromoDrafts().map { draft ->
+                    TicketPromoEntity(
+                        barangayId = id,
+                        title = draft.title,
+                        price = draft.price,
+                        mikrotikProfile = draft.mikrotikProfile,
+                        isActive = draft.isActive
+                    )
+                }
+            }
+            if (promosToInsert.isNotEmpty()) {
+                ticketPromoDao.insertAll(promosToInsert)
+            }
+            entity.copy(id = id)
+        }
+        AuthResult.Success(created)
+    }
+
+    suspend fun updateBarangayRouterSettings(
+        barangayId: Long,
+        name: String,
+        remoteHostPort: String,
+        apiMode: String,
+        apiUsername: String,
+        apiPassword: String,
+        hotspotServer: String,
+        hotspotHeaderName: String,
+        voucherCodeLength: Int,
+        voucherCodeCharset: String
+    ): AuthResult<BarangayEntity> = withContext(Dispatchers.IO) {
+        val existing = barangayDao.getBarangayById(barangayId)
+            ?: return@withContext AuthResult.Error("Barangay not found.")
+
+        val trimmedName = name.trim()
+        val trimmedHost = remoteHostPort.trim()
+        val trimmedUser = apiUsername.trim()
+        val trimmedHeader = hotspotHeaderName.trim()
+        val trimmedServer = hotspotServer.trim().ifBlank { BarangayEntity.DEFAULT_HOTSPOT_SERVER }
+
+        if (trimmedName.length < 2) {
+            return@withContext AuthResult.Error("Barangay name cannot be empty.")
+        }
+        if (!isValidHostPortForMode(trimmedHost, apiMode)) {
+            return@withContext AuthResult.Error("Enter a valid Remote Host / IP:Port (e.g., tunnel2.mozitechsvc.com:53760 or 10.10.10.1).")
+        }
+        if (trimmedUser.isEmpty()) {
+            return@withContext AuthResult.Error("RouterOS API username is required.")
+        }
+        if (trimmedHeader.isEmpty()) {
+            return@withContext AuthResult.Error("Hotspot / Vendo Header Name is required.")
+        }
+        if (voucherCodeLength !in 4..12) {
+            return@withContext AuthResult.Error("Voucher code length must be between 4 and 12.")
+        }
+
+        val updated = existing.copy(
+            name = trimmedName,
+            originLabel = trimmedName,
+            remoteHostPort = trimmedHost,
+            apiMode = apiMode,
+            apiUsername = trimmedUser,
+            apiPassword = apiPassword,
+            hotspotServer = trimmedServer,
+            hotspotHeaderName = trimmedHeader,
+            voucherCodeLength = voucherCodeLength,
+            voucherCodeCharset = voucherCodeCharset
+        )
+        barangayDao.updateBarangay(updated)
+        AuthResult.Success(updated)
+    }
+
+    suspend fun testBarangayConnection(
+        barangayId: Long,
+        remoteHostPort: String,
+        apiMode: String,
+        username: String,
+        password: String
+    ): AuthResult<MikrotikSystemInfo> = withContext(Dispatchers.IO) {
+        val testedAt = System.currentTimeMillis()
+        when (val result = mikrotikClient.testConnectionWithMode(remoteHostPort, username, password, apiMode)) {
+            is MikrotikResult.Success -> {
+                val msg = "Connected to ${result.data.boardName} (${result.data.version})"
+                barangayDao.updateConnectionStatus(
+                    barangayId = barangayId,
+                    status = BarangayEntity.STATUS_ONLINE,
+                    message = msg,
+                    testedAt = testedAt
+                )
+                AuthResult.Success(result.data)
+            }
+            is MikrotikResult.Error -> {
+                barangayDao.updateConnectionStatus(
+                    barangayId = barangayId,
+                    status = BarangayEntity.STATUS_OFFLINE,
+                    message = result.message,
+                    testedAt = testedAt
+                )
+                AuthResult.Error(result.message)
+            }
+        }
+    }
+
+    private fun isValidHostPortForMode(hostPort: String, apiMode: String): Boolean {
+        return if (apiMode == BarangayEntity.API_MODE_ROUTEROS_8728) {
+            OkHttpMikrotikClient.parseHostAndPort(hostPort) != null
+        } else {
+            OkHttpMikrotikClient.normalizeBaseUrl(hostPort) != null
         }
     }
 
@@ -181,7 +865,8 @@ class VoucherRepository(
         title: String,
         price: Double,
         mikrotikProfile: String,
-        isActive: Boolean = true
+        isActive: Boolean = true,
+        barangayId: Long? = null
     ): AuthResult<TicketPromoEntity> = withContext(Dispatchers.IO) {
         val trimmedTitle = title.trim()
         val trimmedProfile = mikrotikProfile.trim()
@@ -195,12 +880,15 @@ class VoucherRepository(
             return@withContext AuthResult.Error("Please enter the MikroTik hotspot profile name.")
         }
 
+        val existing = if (promoId != null && promoId > 0L) ticketPromoDao.getById(promoId) else null
         val entity = TicketPromoEntity(
             id = promoId ?: 0L,
+            barangayId = existing?.barangayId ?: barangayId,
             title = trimmedTitle,
             price = roundCurrency(price),
             mikrotikProfile = trimmedProfile,
-            isActive = isActive
+            isActive = isActive,
+            createdAt = existing?.createdAt ?: System.currentTimeMillis()
         )
         val savedId = if (promoId == null || promoId == 0L) {
             ticketPromoDao.insertPromo(entity)
@@ -230,61 +918,143 @@ class VoucherRepository(
         AuthResult.Success(Unit)
     }
 
+    suspend fun deleteReseller(resellerId: Long): AuthResult<ResellerEntity> =
+        withContext(Dispatchers.IO) {
+            database.withTransaction {
+                val reseller = resellerDao.getById(resellerId)
+                    ?: return@withTransaction AuthResult.Error("Reseller account not found.")
+                voucherOrderDao.deletePendingOrdersForReseller(resellerId)
+                val deleted = resellerDao.deleteResellerById(resellerId)
+                if (deleted == 0) {
+                    return@withTransaction AuthResult.Error("Failed to remove reseller account.")
+                }
+                AuthResult.Success(reseller)
+            }
+        }
+
     suspend fun submitOrder(
         resellerId: Long,
         promoId: Long,
         quantity: Int,
-        gcashRefNumber: String,
+        gcashRefNumber: String = "",
+        receiptImagePath: String?
+    ): AuthResult<VoucherOrderEntity> = submitBatchOrder(
+        resellerId = resellerId,
+        items = listOf(CartItemRequest(promoId = promoId, quantity = quantity)),
+        gcashRefNumber = gcashRefNumber,
+        receiptImagePath = receiptImagePath
+    )
+
+    suspend fun submitBatchOrder(
+        resellerId: Long,
+        items: List<CartItemRequest>,
+        gcashRefNumber: String = "",
         receiptImagePath: String?
     ): AuthResult<VoucherOrderEntity> = withContext(Dispatchers.IO) {
         val trimmedRef = gcashRefNumber.trim()
-        if (quantity !in 1..500) {
-            return@withContext AuthResult.Error("Quantity must be between 1 and 500.")
+        val trimmedReceiptPath = receiptImagePath?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return@withContext AuthResult.Error("Please attach your GCash receipt screenshot before submitting.")
+
+        val mergedItems = items
+            .filter { it.quantity > 0 }
+            .groupBy { it.promoId }
+            .map { (promoId, group) ->
+                CartItemRequest(promoId = promoId, quantity = group.sumOf { it.quantity })
+            }
+
+        if (mergedItems.isEmpty()) {
+            return@withContext AuthResult.Error("Select at least 1 ticket before submitting.")
         }
-        if (trimmedRef.length < 4) {
-            return@withContext AuthResult.Error("Please enter a valid GCash Reference Number.")
+
+        val totalQuantity = mergedItems.sumOf { it.quantity }
+        if (totalQuantity !in 1..500) {
+            return@withContext AuthResult.Error("Total ticket quantity must be between 1 and 500.")
         }
 
         ensureDefaultsSeeded()
-        val headerName = adminSettingsDao.getSettings()?.hotspotHeaderName
+        val settingsHeader = adminSettingsDao.getSettings()?.hotspotHeaderName
             ?.ifBlank { AdminSettingsEntity.DEFAULT_HOTSPOT_HEADER }
             ?: AdminSettingsEntity.DEFAULT_HOTSPOT_HEADER
 
         database.withTransaction {
             val reseller = resellerDao.getById(resellerId)
                 ?: return@withTransaction AuthResult.Error("Reseller account not found.")
-            val promo = ticketPromoDao.getById(promoId)
-                ?: return@withTransaction AuthResult.Error("Selected ticket promo is no longer available.")
-            if (!promo.isActive) {
-                return@withTransaction AuthResult.Error("Selected ticket promo is currently inactive.")
+
+            val resolvedLines = mutableListOf<OrderLineItem>()
+            for (itemReq in mergedItems) {
+                val promo = ticketPromoDao.getById(itemReq.promoId)
+                    ?: return@withTransaction AuthResult.Error("One of the selected ticket promos is no longer available.")
+                if (!promo.isActive) {
+                    return@withTransaction AuthResult.Error("${promo.title} is currently inactive.")
+                }
+                if (promo.barangayId != null && reseller.barangayId != null && promo.barangayId != reseller.barangayId) {
+                    return@withTransaction AuthResult.Error("${promo.title} belongs to a different barangay.")
+                }
+                val linePricing = calculatePricing(
+                    unitPrice = promo.price,
+                    quantity = itemReq.quantity,
+                    commissionPercent = reseller.commissionRate
+                )
+                resolvedLines.add(
+                    OrderLineItem(
+                        promoId = promo.id,
+                        promoTitle = formatPromoLabel(promo.price, promo.title),
+                        promoDuration = promo.title.trim(),
+                        mikrotikProfile = promo.mikrotikProfile,
+                        unitPrice = promo.price,
+                        quantity = itemReq.quantity,
+                        lineTotal = linePricing.totalPrice,
+                        discountAmount = linePricing.discountAmount,
+                        netAmountToPay = linePricing.netAmountToPay
+                    )
+                )
             }
 
-            val breakdown = calculatePricing(
-                unitPrice = promo.price,
-                quantity = quantity,
+            val barangay = reseller.barangayId?.let { barangayDao.getBarangayById(it) }
+            val originBarangay = barangay?.originLabel ?: reseller.originBarangay
+            val headerName = barangay?.hotspotHeaderName?.ifBlank { settingsHeader } ?: settingsHeader
+
+            val combinedPricing = calculateBatchPricing(
+                items = resolvedLines.map { it.unitPrice to it.quantity },
                 commissionPercent = reseller.commissionRate
             )
+
+            val primaryLine = resolvedLines.first()
+            val summaryTitle = if (resolvedLines.size == 1) {
+                primaryLine.promoTitle
+            } else {
+                "Combined Batch (${resolvedLines.size} promos)"
+            }
+            val summaryProfile = if (resolvedLines.size == 1) {
+                primaryLine.mikrotikProfile
+            } else {
+                resolvedLines.joinToString(", ") { it.mikrotikProfile }
+            }
 
             val order = VoucherOrderEntity(
                 resellerId = reseller.id,
                 resellerName = reseller.fullName,
                 resellerMobileNumber = reseller.mobileNumber,
-                promoId = promo.id,
-                promoTitle = formatPromoLabel(promo.price, promo.title),
-                mikrotikProfile = promo.mikrotikProfile,
-                unitPrice = promo.price,
-                quantity = quantity,
-                totalPrice = breakdown.totalPrice,
+                barangayId = barangay?.id ?: reseller.barangayId,
+                originBarangay = originBarangay,
+                promoId = primaryLine.promoId,
+                promoTitle = summaryTitle,
+                mikrotikProfile = summaryProfile,
+                unitPrice = if (resolvedLines.size == 1) primaryLine.unitPrice else 0.0,
+                quantity = totalQuantity,
+                redeemedCount = 0,
+                totalPrice = combinedPricing.totalPrice,
                 commissionPercent = reseller.commissionRate,
-                discountAmount = breakdown.discountAmount,
-                netAmountToPay = breakdown.netAmountToPay,
+                discountAmount = combinedPricing.discountAmount,
+                netAmountToPay = combinedPricing.netAmountToPay,
                 gcashRefNumber = trimmedRef,
-                receiptImagePath = receiptImagePath,
+                receiptImagePath = trimmedReceiptPath,
                 status = VoucherOrderEntity.STATUS_PENDING,
                 generatedCodes = "",
                 mikrotikComment = "",
                 hotspotHeaderName = headerName,
-                createdAt = System.currentTimeMillis()
+                createdAt = System.currentTimeMillis(),
+                batchItemsJson = VoucherOrderEntity.encodeLineItems(resolvedLines)
             )
             val id = voucherOrderDao.insertOrder(order)
             AuthResult.Success(order.copy(id = id))
@@ -297,90 +1067,229 @@ class VoucherRepository(
             val order = voucherOrderDao.getOrderById(orderId)
                 ?: return@withContext AuthResult.Error("Order not found.")
             if (order.status != VoucherOrderEntity.STATUS_PENDING) {
-                return@withContext AuthResult.Error("Order has already been approved.")
+                return@withContext AuthResult.Error("Order is no longer pending.")
             }
 
+            val barangay = order.barangayId?.let { barangayDao.getBarangayById(it) }
             val settings = adminSettingsDao.getSettings() ?: AdminSettingsEntity()
-            if (settings.mikrotikIp.isBlank() || settings.mikrotikUsername.isBlank()) {
+
+            val targetHost = barangay?.remoteHostPort ?: settings.mikrotikIp
+            val targetUser = barangay?.apiUsername ?: settings.mikrotikUsername
+            val targetPass = barangay?.apiPassword ?: settings.mikrotikPassword
+            val targetMode = barangay?.apiMode ?: BarangayEntity.API_MODE_REST
+            val codeLength = (barangay?.voucherCodeLength ?: settings.voucherCodeLength).coerceIn(4, 12)
+            val codeCharset = barangay?.voucherCodeCharset ?: settings.voucherCodeCharset
+            val headerSnapshot = (barangay?.hotspotHeaderName ?: settings.hotspotHeaderName)
+                .ifBlank { AdminSettingsEntity.DEFAULT_HOTSPOT_HEADER }
+            val server = (barangay?.hotspotServer ?: settings.hotspotServer)
+                .ifBlank { AdminSettingsEntity.DEFAULT_HOTSPOT_SERVER }
+
+            if (targetHost.isBlank() || targetUser.isBlank()) {
                 return@withContext AuthResult.Error(
-                    "Configure MikroTik Router IP and API Username in Setup before approving orders."
+                    "Configure Router Host/IP and API Username before approving orders."
                 )
             }
 
-            val codeLength = settings.voucherCodeLength.coerceIn(4, 12)
-            val uniqueCodes = LinkedHashSet<String>(order.quantity)
-            var guard = 0
-            while (uniqueCodes.size < order.quantity && guard < order.quantity * 30) {
-                guard++
-                uniqueCodes.add(buildVoucherCode(codeLength, settings.voucherCodeCharset))
-            }
-            if (uniqueCodes.size < order.quantity) {
-                return@withContext AuthResult.Error(
-                    "Could not generate ${order.quantity} unique codes with length $codeLength."
+            val items = order.lineItems()
+            val totalRequested = items.sumOf { it.quantity }.coerceAtLeast(order.quantity)
+            val uniqueCodes = generateUniqueVoucherCodes(totalRequested, codeLength, codeCharset)
+                ?: return@withContext AuthResult.Error(
+                    "Could not generate $totalRequested unique codes with length $codeLength."
                 )
-            }
 
-            val codesList = uniqueCodes.toList()
+            val allCodesList = uniqueCodes.toList()
             val approvalTime = System.currentTimeMillis()
             val mikhmonComment = formatMikhmonComment(
                 orderId = order.id,
                 resellerName = order.resellerName,
                 timestampMillis = approvalTime
             )
-            val headerSnapshot = settings.hotspotHeaderName.ifBlank {
-                AdminSettingsEntity.DEFAULT_HOTSPOT_HEADER
-            }
-            val server = settings.hotspotServer.ifBlank {
-                AdminSettingsEntity.DEFAULT_HOTSPOT_SERVER
-            }
 
-            // Create every voucher on MikroTik hEX first; keep order PENDING if any ticket fails
-            codesList.forEachIndexed { index, code ->
-                when (
-                    val apiResult = mikrotikClient.createHotspotVoucherUser(
-                        routerIp = settings.mikrotikIp,
-                        username = settings.mikrotikUsername,
-                        password = settings.mikrotikPassword,
-                        server = server,
-                        profile = order.mikrotikProfile,
-                        voucherCode = code,
-                        comment = mikhmonComment
-                    )
-                ) {
-                    is MikrotikResult.Success -> Unit
-                    is MikrotikResult.Error -> {
-                        return@withContext AuthResult.Error(
-                            "MikroTik error on ticket ${index + 1}/${codesList.size}: ${apiResult.message} Order #${order.id} remains PENDING."
+            // Assign codes per line item and push each voucher with its promo's MikroTik profile
+            val updatedItems = mutableListOf<OrderLineItem>()
+            var codeCursor = 0
+            var pushedCount = 0
+            for (item in items) {
+                val itemCodes = allCodesList.subList(codeCursor, (codeCursor + item.quantity).coerceAtMost(allCodesList.size))
+                codeCursor += itemCodes.size
+                for (code in itemCodes) {
+                    pushedCount++
+                    val apiResult = if (barangay != null) {
+                        mikrotikClient.createHotspotVoucherUserWithMode(
+                            routerHostPort = targetHost,
+                            username = targetUser,
+                            password = targetPass,
+                            server = server,
+                            profile = item.mikrotikProfile,
+                            voucherCode = code,
+                            comment = mikhmonComment,
+                            apiMode = targetMode
+                        )
+                    } else {
+                        mikrotikClient.createHotspotVoucherUser(
+                            routerIp = targetHost,
+                            username = targetUser,
+                            password = targetPass,
+                            server = server,
+                            profile = item.mikrotikProfile,
+                            voucherCode = code,
+                            comment = mikhmonComment
                         )
                     }
+                    when (apiResult) {
+                        is MikrotikResult.Success -> Unit
+                        is MikrotikResult.Error -> {
+                            if (barangay != null) {
+                                barangayDao.updateConnectionStatus(
+                                    barangayId = barangay.id,
+                                    status = BarangayEntity.STATUS_OFFLINE,
+                                    message = apiResult.message,
+                                    testedAt = System.currentTimeMillis()
+                                )
+                            }
+                            return@withContext AuthResult.Error(
+                                "MikroTik error on ticket $pushedCount/${allCodesList.size}: ${apiResult.message} Order #${order.id} remains PENDING."
+                            )
+                        }
+                    }
                 }
+                updatedItems.add(item.copy(generatedCodes = itemCodes))
             }
 
-            val codesJoined = codesList.joinToString("\n")
-            database.withTransaction {
-                val updatedRows = voucherOrderDao.approveOrderIfPending(
-                    orderId = orderId,
-                    newStatus = VoucherOrderEntity.STATUS_APPROVED,
+            if (barangay != null) {
+                barangayDao.updateConnectionStatus(
+                    barangayId = barangay.id,
+                    status = BarangayEntity.STATUS_ONLINE,
+                    message = "Pushed ${allCodesList.size} vouchers (${order.itemizedSummaryText()})",
+                    testedAt = approvalTime
+                )
+            }
+
+            persistApprovedOrder(
+                order = order,
+                codesList = allCodesList,
+                updatedLineItems = updatedItems,
+                mikhmonComment = mikhmonComment,
+                headerSnapshot = headerSnapshot,
+                approvalTime = approvalTime
+            )
+        }
+
+    suspend fun approveOrderOfflinePreview(orderId: Long): AuthResult<VoucherOrderEntity> =
+        withContext(Dispatchers.IO) {
+            ensureDefaultsSeeded()
+            val order = voucherOrderDao.getOrderById(orderId)
+                ?: return@withContext AuthResult.Error("Order not found.")
+            if (order.status != VoucherOrderEntity.STATUS_PENDING) {
+                return@withContext AuthResult.Error("Order is no longer pending.")
+            }
+
+            val barangay = order.barangayId?.let { barangayDao.getBarangayById(it) }
+            val settings = adminSettingsDao.getSettings() ?: AdminSettingsEntity()
+            val codeLength = (barangay?.voucherCodeLength ?: settings.voucherCodeLength).coerceIn(4, 12)
+            val codeCharset = barangay?.voucherCodeCharset ?: settings.voucherCodeCharset
+            val headerSnapshot = (barangay?.hotspotHeaderName ?: settings.hotspotHeaderName)
+                .ifBlank { AdminSettingsEntity.DEFAULT_HOTSPOT_HEADER }
+
+            val items = order.lineItems()
+            val totalRequested = items.sumOf { it.quantity }.coerceAtLeast(order.quantity)
+            val uniqueCodes = generateUniqueVoucherCodes(totalRequested, codeLength, codeCharset)
+                ?: return@withContext AuthResult.Error("Failed to generate preview voucher codes.")
+
+            val allCodesList = uniqueCodes.toList()
+            var codeCursor = 0
+            val updatedItems = items.map { item ->
+                val itemCodes = allCodesList.subList(codeCursor, (codeCursor + item.quantity).coerceAtMost(allCodesList.size))
+                codeCursor += itemCodes.size
+                item.copy(generatedCodes = itemCodes)
+            }
+
+            val approvalTime = System.currentTimeMillis()
+            val mikhmonComment = formatMikhmonComment(
+                orderId = order.id,
+                resellerName = order.resellerName,
+                timestampMillis = approvalTime
+            )
+
+            persistApprovedOrder(
+                order = order,
+                codesList = allCodesList,
+                updatedLineItems = updatedItems,
+                mikhmonComment = mikhmonComment,
+                headerSnapshot = headerSnapshot,
+                approvalTime = approvalTime
+            )
+        }
+
+    suspend fun rejectOrder(orderId: Long, reason: String? = null): AuthResult<Unit> =
+        withContext(Dispatchers.IO) {
+            val cleanReason = reason?.trim()?.takeIf { it.isNotEmpty() } ?: "Rejected by Admin"
+            val updated = voucherOrderDao.rejectOrderIfPending(
+                orderId = orderId,
+                newStatus = VoucherOrderEntity.STATUS_REJECTED,
+                reason = cleanReason,
+                rejectedAt = System.currentTimeMillis()
+            )
+            if (updated == 0) {
+                return@withContext AuthResult.Error("Order not found or already processed.")
+            }
+            AuthResult.Success(Unit)
+        }
+
+    private suspend fun persistApprovedOrder(
+        order: VoucherOrderEntity,
+        codesList: List<String>,
+        updatedLineItems: List<OrderLineItem>,
+        mikhmonComment: String,
+        headerSnapshot: String,
+        approvalTime: Long
+    ): AuthResult<VoucherOrderEntity> {
+        val codesJoined = codesList.joinToString("\n")
+        val updatedBatchJson = if (order.batchItemsJson.isNotBlank() || updatedLineItems.size > 1) {
+            VoucherOrderEntity.encodeLineItems(updatedLineItems)
+        } else {
+            ""
+        }
+        return database.withTransaction {
+            val updatedRows = voucherOrderDao.approveOrderIfPending(
+                orderId = order.id,
+                newStatus = VoucherOrderEntity.STATUS_APPROVED,
+                generatedCodes = codesJoined,
+                batchItemsJson = updatedBatchJson,
+                mikrotikComment = mikhmonComment,
+                hotspotHeaderName = headerSnapshot,
+                approvedAt = approvalTime
+            )
+            if (updatedRows != 1) {
+                return@withTransaction AuthResult.Error("Order was already modified. Please refresh.")
+            }
+
+            AuthResult.Success(
+                order.copy(
+                    status = VoucherOrderEntity.STATUS_APPROVED,
                     generatedCodes = codesJoined,
+                    batchItemsJson = updatedBatchJson,
                     mikrotikComment = mikhmonComment,
                     hotspotHeaderName = headerSnapshot,
                     approvedAt = approvalTime
                 )
-                if (updatedRows != 1) {
-                    return@withTransaction AuthResult.Error("Order was already modified. Please refresh.")
-                }
-
-                AuthResult.Success(
-                    order.copy(
-                        status = VoucherOrderEntity.STATUS_APPROVED,
-                        generatedCodes = codesJoined,
-                        mikrotikComment = mikhmonComment,
-                        hotspotHeaderName = headerSnapshot,
-                        approvedAt = approvalTime
-                    )
-                )
-            }
+            )
         }
+    }
+
+    private fun generateUniqueVoucherCodes(
+        quantity: Int,
+        codeLength: Int,
+        charsetType: String
+    ): LinkedHashSet<String>? {
+        val uniqueCodes = LinkedHashSet<String>(quantity)
+        var guard = 0
+        while (uniqueCodes.size < quantity && guard < quantity * 30) {
+            guard++
+            uniqueCodes.add(buildVoucherCode(codeLength, charsetType))
+        }
+        return if (uniqueCodes.size < quantity) null else uniqueCodes
+    }
 
     private fun buildVoucherCode(length: Int, charsetType: String): String {
         val alphabet = when (charsetType) {
@@ -407,6 +1316,64 @@ class VoucherRepository(
             val discountAmount: Double,
             val netAmountToPay: Double
         )
+
+        fun computeMonthlySummary(
+            orders: List<VoucherOrderEntity>,
+            month: MonthYearKey
+        ): MonthlySummaryStats {
+            val approvedInMonth = orders.filter { order ->
+                order.status == VoucherOrderEntity.STATUS_APPROVED &&
+                    month.matches(order.approvedAt ?: order.createdAt)
+            }
+            val bought = approvedInMonth.sumOf { it.quantity }
+            val redeemed = approvedInMonth.sumOf { it.safeRedeemedCount }
+            val remaining = (bought - redeemed).coerceAtLeast(0)
+            val gross = roundCurrency(approvedInMonth.sumOf { it.totalPrice })
+            val commission = roundCurrency(approvedInMonth.sumOf { it.discountAmount })
+            val netAdmin = roundCurrency(approvedInMonth.sumOf { it.netAmountToPay })
+            val promoBreakdown = approvedInMonth
+                .flatMap { order ->
+                    val items = order.lineItems()
+                    var remainingOrderRedeemed = order.safeRedeemedCount
+                    items.map { item ->
+                        val itemRedeemed = if (item.redeemedCount > 0) {
+                            item.redeemedCount.coerceAtMost(item.quantity)
+                        } else if (remainingOrderRedeemed > 0) {
+                            val allocated = remainingOrderRedeemed.coerceAtMost(item.quantity)
+                            remainingOrderRedeemed -= allocated
+                            allocated
+                        } else {
+                            0
+                        }
+                        Triple(order.id, item, itemRedeemed)
+                    }
+                }
+                .groupBy { (_, item, _) -> item.promoTitle }
+                .map { (title, entries) ->
+                    PromoMonthlyBreakdown(
+                        promoTitle = title,
+                        unitPrice = entries.firstOrNull()?.second?.unitPrice ?: 0.0,
+                        batchCount = entries.map { it.first }.distinct().size,
+                        ticketsCount = entries.sumOf { it.second.quantity },
+                        redeemedCount = entries.sumOf { it.third },
+                        grossSales = roundCurrency(entries.sumOf { it.second.lineTotal }),
+                        resellerCommission = roundCurrency(entries.sumOf { it.second.discountAmount }),
+                        netAdminShare = roundCurrency(entries.sumOf { it.second.netAmountToPay })
+                    )
+                }
+                .sortedWith(compareBy<PromoMonthlyBreakdown> { it.unitPrice }.thenBy { it.promoTitle })
+
+            return MonthlySummaryStats(
+                ticketsBought = bought,
+                ticketsRedeemed = redeemed,
+                ticketsRemaining = remaining,
+                grossSales = gross,
+                resellerCommission = commission,
+                netAdminShare = netAdmin,
+                approvedOrderCount = approvedInMonth.size,
+                promoBreakdown = promoBreakdown
+            )
+        }
 
         fun formatMikhmonComment(
             orderId: Long,
@@ -440,6 +1407,21 @@ class VoucherRepository(
             )
         }
 
+        fun calculateBatchPricing(
+            items: List<Pair<Double, Int>>,
+            commissionPercent: Double
+        ): PricingBreakdown {
+            val safeCommission = commissionPercent.coerceIn(0.0, 100.0)
+            val grossTotal = roundCurrency(items.sumOf { (price, qty) -> price * qty.coerceAtLeast(0) })
+            val discount = roundCurrency(grossTotal * (safeCommission / 100.0))
+            val net = roundCurrency((grossTotal - discount).coerceAtLeast(0.0))
+            return PricingBreakdown(
+                totalPrice = grossTotal,
+                discountAmount = discount,
+                netAmountToPay = net
+            )
+        }
+
         fun roundCurrency(value: Double): Double = (value * 100.0).roundToLong() / 100.0
 
         fun formatPromoLabel(price: Double, title: String): String {
@@ -451,25 +1433,75 @@ class VoucherRepository(
             return "$priceText - $title"
         }
 
-        private fun defaultPromos(): List<TicketPromoEntity> = listOf(
-            TicketPromoEntity(
+        fun defaultPromoDrafts(): List<PromoDraft> = listOf(
+            PromoDraft(
                 title = "3 Hours",
                 price = 10.0,
                 mikrotikProfile = "3hrs-10php",
                 isActive = true
             ),
-            TicketPromoEntity(
+            PromoDraft(
                 title = "1 Day",
                 price = 20.0,
                 mikrotikProfile = "1day-20php",
                 isActive = true
             ),
-            TicketPromoEntity(
+            PromoDraft(
                 title = "3 Days",
                 price = 50.0,
                 mikrotikProfile = "3days-50php",
                 isActive = true
             )
         )
+
+        private fun defaultPromos(): List<TicketPromoEntity> = defaultPromoDrafts().map { draft ->
+            TicketPromoEntity(
+                barangayId = null,
+                title = draft.title,
+                price = draft.price,
+                mikrotikProfile = draft.mikrotikProfile,
+                isActive = draft.isActive
+            )
+        }
+
+        private fun samplePromosForBarangay(
+            barangayId: Long,
+            barangayIndex: Int
+        ): List<TicketPromoEntity> {
+            val drafts = when (barangayIndex % 4) {
+                0 -> listOf(
+                    PromoDraft("1 Hour", 5.0, "1hr-5php"),
+                    PromoDraft("3 Hours", 10.0, "3hrs-10php"),
+                    PromoDraft("1 Day", 20.0, "1day-20php"),
+                    PromoDraft("3 Days", 50.0, "3days-50php")
+                )
+                1 -> listOf(
+                    PromoDraft("3 Hours", 10.0, "3hrs-10php"),
+                    PromoDraft("1 Day", 20.0, "1day-20php"),
+                    PromoDraft("3 Days", 50.0, "3days-50php"),
+                    PromoDraft("7 Days", 100.0, "7days-100php")
+                )
+                2 -> listOf(
+                    PromoDraft("4 Hours", 10.0, "4hrs-10php"),
+                    PromoDraft("1 Day", 25.0, "1day-25php"),
+                    PromoDraft("3 Days", 60.0, "3days-60php")
+                )
+                else -> listOf(
+                    PromoDraft("2 Hours", 10.0, "2hrs-10php"),
+                    PromoDraft("12 Hours", 15.0, "12hrs-15php"),
+                    PromoDraft("1 Day", 20.0, "1day-20php"),
+                    PromoDraft("3 Days", 50.0, "3days-50php")
+                )
+            }
+            return drafts.map { draft ->
+                TicketPromoEntity(
+                    barangayId = barangayId,
+                    title = draft.title,
+                    price = draft.price,
+                    mikrotikProfile = draft.mikrotikProfile,
+                    isActive = draft.isActive
+                )
+            }
+        }
     }
 }

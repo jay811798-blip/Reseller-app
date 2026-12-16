@@ -9,12 +9,14 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.data.local.dao.ActivationCodeDao
 import com.example.data.local.dao.AdminDao
 import com.example.data.local.dao.AdminSettingsDao
+import com.example.data.local.dao.BarangayDao
 import com.example.data.local.dao.ResellerDao
 import com.example.data.local.dao.TicketPromoDao
 import com.example.data.local.dao.VoucherOrderDao
 import com.example.data.local.entity.ActivationCodeEntity
 import com.example.data.local.entity.AdminEntity
 import com.example.data.local.entity.AdminSettingsEntity
+import com.example.data.local.entity.BarangayEntity
 import com.example.data.local.entity.ResellerEntity
 import com.example.data.local.entity.TicketPromoEntity
 import com.example.data.local.entity.VoucherOrderEntity
@@ -26,9 +28,10 @@ import com.example.data.local.entity.VoucherOrderEntity
         ActivationCodeEntity::class,
         AdminSettingsEntity::class,
         TicketPromoEntity::class,
-        VoucherOrderEntity::class
+        VoucherOrderEntity::class,
+        BarangayEntity::class
     ],
-    version = 4,
+    version = 7,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -38,6 +41,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun adminSettingsDao(): AdminSettingsDao
     abstract fun ticketPromoDao(): TicketPromoDao
     abstract fun voucherOrderDao(): VoucherOrderDao
+    abstract fun barangayDao(): BarangayDao
 
     companion object {
         @Volatile
@@ -135,6 +139,55 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `barangays` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `originLabel` TEXT NOT NULL,
+                        `remoteHostPort` TEXT NOT NULL,
+                        `apiMode` TEXT NOT NULL,
+                        `apiUsername` TEXT NOT NULL,
+                        `apiPassword` TEXT NOT NULL,
+                        `hotspotServer` TEXT NOT NULL,
+                        `hotspotHeaderName` TEXT NOT NULL,
+                        `voucherCodeLength` INTEGER NOT NULL,
+                        `voucherCodeCharset` TEXT NOT NULL,
+                        `connectionStatus` TEXT NOT NULL,
+                        `lastConnectionMessage` TEXT NOT NULL,
+                        `lastTestedAt` INTEGER,
+                        `createdAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("ALTER TABLE `resellers` ADD COLUMN `barangayId` INTEGER")
+                db.execSQL("ALTER TABLE `resellers` ADD COLUMN `originBarangay` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `activation_codes` ADD COLUMN `barangayId` INTEGER")
+                db.execSQL("ALTER TABLE `activation_codes` ADD COLUMN `originBarangay` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `activation_codes` ADD COLUMN `createdBy` TEXT NOT NULL DEFAULT 'Admin'")
+                db.execSQL("ALTER TABLE `voucher_orders` ADD COLUMN `barangayId` INTEGER")
+                db.execSQL("ALTER TABLE `voucher_orders` ADD COLUMN `originBarangay` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `voucher_orders` ADD COLUMN `redeemedCount` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `voucher_orders` ADD COLUMN `rejectionReason` TEXT")
+                db.execSQL("ALTER TABLE `voucher_orders` ADD COLUMN `rejectedAt` INTEGER")
+                db.execSQL("ALTER TABLE `admin_settings` ADD COLUMN `sampleBarangaysSeeded` INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `ticket_promos` ADD COLUMN `barangayId` INTEGER")
+            }
+        }
+
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `voucher_orders` ADD COLUMN `batchItemsJson` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -142,7 +195,14 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "hotspot_voucher_db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(
+                        MIGRATION_1_2,
+                        MIGRATION_2_3,
+                        MIGRATION_3_4,
+                        MIGRATION_4_5,
+                        MIGRATION_5_6,
+                        MIGRATION_6_7
+                    )
                     .build()
                     .also { INSTANCE = it }
             }

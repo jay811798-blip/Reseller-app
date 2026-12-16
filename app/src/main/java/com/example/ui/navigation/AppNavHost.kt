@@ -3,15 +3,20 @@ package com.example.ui.navigation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
+import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
+import com.example.ui.screens.AdminBarangayDetailScreen
 import com.example.ui.screens.AdminDashboardScreen
 import com.example.ui.screens.AdminLoginScreen
+import com.example.ui.screens.AdminResellerDetailScreen
 import com.example.ui.screens.ResellerDashboardScreen
 import com.example.ui.screens.ResellerLoginScreen
 import com.example.ui.screens.ResellerRegistrationScreen
@@ -25,7 +30,12 @@ object AppRoutes {
     const val RESELLER_LOGIN = "reseller_login"
     const val RESELLER_REGISTER = "reseller_register"
     const val ADMIN_DASHBOARD = "admin_dashboard"
+    const val ADMIN_BARANGAY_DETAIL = "admin_barangay/{barangayId}"
+    const val ADMIN_RESELLER_DETAIL = "admin_reseller/{resellerId}"
     const val RESELLER_DASHBOARD = "reseller_dashboard"
+
+    fun barangayDetail(barangayId: Long): String = "admin_barangay/$barangayId"
+    fun resellerDetail(resellerId: Long): String = "admin_reseller/$resellerId"
 }
 
 @Composable
@@ -135,7 +145,7 @@ fun HotspotVoucherNavHost(
                 registeredResellerCount = authState.registeredResellerCount,
                 activationCodes = authState.activationCodes,
                 adminSettings = dashboardState.adminSettings,
-                allPromos = dashboardState.allPromos,
+                allBarangays = dashboardState.allBarangays,
                 allResellers = dashboardState.allResellers,
                 allOrders = dashboardState.allOrders,
                 isLoading = authState.isLoading || dashboardState.isBusy,
@@ -145,9 +155,32 @@ fun HotspotVoucherNavHost(
                 activationCodeActionSuccess = authState.activationCodeActionSuccess,
                 adminFeedbackMessage = dashboardState.adminFeedbackMessage,
                 adminFeedbackIsError = dashboardState.adminFeedbackIsError,
-                mikrotikTestMessage = dashboardState.mikrotikTestMessage,
-                mikrotikTestIsError = dashboardState.mikrotikTestIsError,
                 adminErrorAlert = dashboardState.adminErrorAlert,
+                pendingFallbackOrderId = dashboardState.pendingFallbackOrderId,
+                onOpenBarangayPage = { barangayId ->
+                    dashboardViewModel.clearAdminFeedback()
+                    authViewModel.clearActivationCodeMessages()
+                    navController.navigate(AppRoutes.barangayDetail(barangayId))
+                },
+                onOpenResellerDetail = { resellerId ->
+                    dashboardViewModel.clearAdminFeedback()
+                    navController.navigate(AppRoutes.resellerDetail(resellerId))
+                },
+                onAddBarangay = { name, hostPort, apiMode, user, pass, server, header, codeLen, initialPromos, onDone ->
+                    dashboardViewModel.addBarangay(
+                        name = name,
+                        remoteHostPort = hostPort,
+                        apiMode = apiMode,
+                        apiUsername = user,
+                        apiPassword = pass,
+                        hotspotServer = server,
+                        hotspotHeaderName = header,
+                        voucherCodeLength = codeLen,
+                        initialPromos = initialPromos
+                    ) {
+                        onDone()
+                    }
+                },
                 onUpdateAdminCredentials = { newMobile, newPassword, confirmPassword, onDone ->
                     authViewModel.updateAdminCredentials(
                         newMobileNumber = newMobile,
@@ -170,38 +203,17 @@ fun HotspotVoucherNavHost(
                 onSaveGcashDetails = { accountName, accountNumber ->
                     dashboardViewModel.saveGcashDetails(accountName, accountNumber)
                 },
-                onSaveMikrotikSettings = { ip, user, pass, header, server, length, charset ->
-                    dashboardViewModel.saveMikrotikSettings(
-                        routerIp = ip,
-                        username = user,
-                        password = pass,
-                        hotspotHeaderName = header,
-                        hotspotServer = server,
-                        voucherCodeLength = length,
-                        voucherCodeCharset = charset
-                    )
-                },
-                onTestMikrotikConnection = { ip, user, pass ->
-                    dashboardViewModel.testMikrotikConnection(ip, user, pass)
-                },
-                onSavePromo = { promoId, title, priceInput, mikrotikProfile, isActive, onDone ->
-                    dashboardViewModel.savePromo(
-                        promoId = promoId,
-                        title = title,
-                        priceInput = priceInput,
-                        mikrotikProfile = mikrotikProfile,
-                        isActive = isActive,
-                        onSuccess = onDone
-                    )
-                },
-                onDeletePromo = { promoId ->
-                    dashboardViewModel.deletePromo(promoId)
-                },
                 onUpdateResellerCommission = { resellerId, commissionInput, onDone ->
                     dashboardViewModel.updateResellerCommission(resellerId, commissionInput, onDone)
                 },
                 onApproveOrder = { orderId ->
                     dashboardViewModel.approveOrder(orderId)
+                },
+                onApproveOrderOfflinePreview = { orderId ->
+                    dashboardViewModel.approveOrderOfflinePreview(orderId)
+                },
+                onRejectOrder = { orderId, reason ->
+                    dashboardViewModel.rejectOrder(orderId, reason)
                 },
                 onDismissErrorAlert = { dashboardViewModel.dismissAdminErrorAlert() },
                 onClearAdminFeedback = { dashboardViewModel.clearAdminFeedback() },
@@ -213,10 +225,151 @@ fun HotspotVoucherNavHost(
             )
         }
 
+        composable(
+            route = AppRoutes.ADMIN_BARANGAY_DETAIL,
+            arguments = listOf(navArgument("barangayId") { type = NavType.LongType })
+        ) { backStackEntry ->
+            val barangayId = backStackEntry.arguments?.getLong("barangayId") ?: 0L
+            val barangay = remember(dashboardState.allBarangays, barangayId) {
+                dashboardState.allBarangays.firstOrNull { it.id == barangayId }
+            }
+            val barangayPromos = remember(dashboardState.allPromos, barangayId) {
+                dashboardState.allPromos.filter { it.barangayId == barangayId }
+            }
+            val barangayResellers = remember(dashboardState.allResellers, barangayId) {
+                dashboardState.allResellers.filter { it.barangayId == barangayId }
+            }
+            val barangayOrders = remember(dashboardState.allOrders, barangayId) {
+                dashboardState.allOrders.filter { it.barangayId == barangayId }
+            }
+            val barangayCodes = remember(authState.activationCodes, barangayId) {
+                authState.activationCodes.filter { it.barangayId == barangayId }
+            }
+
+            AdminBarangayDetailScreen(
+                barangay = barangay,
+                barangayPromos = barangayPromos,
+                barangayResellers = barangayResellers,
+                barangayOrders = barangayOrders,
+                barangayActivationCodes = barangayCodes,
+                isBusy = authState.isLoading || dashboardState.isBusy,
+                feedbackMessage = dashboardState.adminFeedbackMessage,
+                feedbackIsError = dashboardState.adminFeedbackIsError,
+                testMessage = dashboardState.barangayTestMessage,
+                testIsError = dashboardState.barangayTestIsError,
+                activationCodeError = authState.activationCodeActionError,
+                activationCodeSuccess = authState.activationCodeActionSuccess,
+                onBackClick = {
+                    dashboardViewModel.clearAdminFeedback()
+                    authViewModel.clearActivationCodeMessages()
+                    navController.popBackStack()
+                },
+                onTestConnection = { id, hostPort, apiMode, user, pass ->
+                    dashboardViewModel.testBarangayConnection(id, hostPort, apiMode, user, pass)
+                },
+                onSaveRouterSettings = { id, name, hostPort, apiMode, user, pass, server, header, len, charset ->
+                    dashboardViewModel.updateBarangayRouterSettings(
+                        barangayId = id,
+                        name = name,
+                        remoteHostPort = hostPort,
+                        apiMode = apiMode,
+                        apiUsername = user,
+                        apiPassword = pass,
+                        hotspotServer = server,
+                        hotspotHeaderName = header,
+                        voucherCodeLength = len,
+                        voucherCodeCharset = charset
+                    )
+                },
+                onSavePromo = { promoId, title, priceInput, mikrotikProfile, isActive, bId, onDone ->
+                    dashboardViewModel.savePromo(
+                        promoId = promoId,
+                        title = title,
+                        priceInput = priceInput,
+                        mikrotikProfile = mikrotikProfile,
+                        isActive = isActive,
+                        barangayId = bId,
+                        onSuccess = onDone
+                    )
+                },
+                onDeletePromo = { promoId ->
+                    dashboardViewModel.deletePromo(promoId)
+                },
+                onGenerateActivationCodes = { count, commissionInput, bId, origin, creator ->
+                    authViewModel.generateActivationCodes(
+                        count = count,
+                        commissionPercentInput = commissionInput,
+                        barangayId = bId,
+                        originBarangay = origin,
+                        createdBy = creator
+                    )
+                },
+                onCopyActivationCode = { code ->
+                    authViewModel.notifyCodeCopied(code)
+                },
+                onAddResellerForBarangay = { fullName, mobile, password, commissionInput, bId, onDone ->
+                    authViewModel.createResellerForBarangay(
+                        fullName = fullName,
+                        mobileNumber = mobile,
+                        password = password,
+                        commissionInput = commissionInput,
+                        barangayId = bId,
+                        onSuccess = onDone
+                    )
+                },
+                onOpenResellerDetail = { resellerId ->
+                    dashboardViewModel.clearAdminFeedback()
+                    navController.navigate(AppRoutes.resellerDetail(resellerId))
+                },
+                onDeleteReseller = { resellerId, onDone ->
+                    dashboardViewModel.deleteReseller(resellerId, onDone)
+                },
+                onClearMessages = {
+                    dashboardViewModel.clearAdminFeedback()
+                    authViewModel.clearActivationCodeMessages()
+                }
+            )
+        }
+
+        composable(
+            route = AppRoutes.ADMIN_RESELLER_DETAIL,
+            arguments = listOf(navArgument("resellerId") { type = NavType.LongType })
+        ) { backStackEntry ->
+            val resellerId = backStackEntry.arguments?.getLong("resellerId") ?: 0L
+            val reseller = remember(dashboardState.allResellers, resellerId) {
+                dashboardState.allResellers.firstOrNull { it.id == resellerId }
+            }
+            val resellerOrders = remember(dashboardState.allOrders, resellerId) {
+                dashboardState.allOrders.filter { it.resellerId == resellerId }
+            }
+
+            AdminResellerDetailScreen(
+                reseller = reseller,
+                orders = resellerOrders,
+                isBusy = dashboardState.isBusy,
+                feedbackMessage = dashboardState.adminFeedbackMessage,
+                feedbackIsError = dashboardState.adminFeedbackIsError,
+                onBackClick = {
+                    dashboardViewModel.clearAdminFeedback()
+                    navController.popBackStack()
+                },
+                onSaveCommission = { id, commissionInput ->
+                    dashboardViewModel.updateResellerCommission(id, commissionInput)
+                },
+                onDeleteReseller = { id, onDone ->
+                    dashboardViewModel.deleteReseller(id) {
+                        onDone()
+                        navController.popBackStack()
+                    }
+                }
+            )
+        }
+
         composable(AppRoutes.RESELLER_DASHBOARD) {
             val loggedInReseller = authState.loggedInReseller
             LaunchedEffect(loggedInReseller?.id) {
                 dashboardViewModel.setActiveReseller(loggedInReseller?.id)
+                dashboardViewModel.loadSavedPrinterPrefs(context)
             }
 
             ResellerDashboardScreen(
@@ -225,24 +378,58 @@ fun HotspotVoucherNavHost(
                 activePromos = dashboardState.activePromos,
                 orders = dashboardState.resellerOrders,
                 pendingReceiptImagePath = dashboardState.pendingReceiptImagePath,
-                isBusy = dashboardState.isBusy,
+                selectedPrinterName = dashboardState.selectedPrinterName,
+                selectedPrinterAddress = dashboardState.selectedPrinterAddress,
+                thermalPaperWidth = dashboardState.thermalPaperWidth,
+                isPrintingThermal = dashboardState.isPrintingThermal,
+                isBusy = authState.isLoading || dashboardState.isBusy,
                 feedbackMessage = dashboardState.resellerFeedbackMessage,
                 feedbackIsError = dashboardState.resellerFeedbackIsError,
+                accountError = authState.resellerAccountError,
+                accountSuccess = authState.resellerAccountSuccess,
                 onAttachReceiptImage = { uri ->
                     dashboardViewModel.attachReceiptImage(context, uri)
                 },
                 onClearReceiptImage = { dashboardViewModel.clearPendingReceiptImage() },
-                onSubmitPaymentOrder = { promoId, quantity, gcashRefNumber, onSuccess ->
-                    dashboardViewModel.submitPaymentOrder(
-                        promoId = promoId,
-                        quantity = quantity,
-                        gcashRefNumber = gcashRefNumber,
+                onSubmitBatchOrder = { items, onSuccess ->
+                    dashboardViewModel.submitBatchPaymentOrder(
+                        items = items,
                         onSuccess = onSuccess
                     )
                 },
-                onDownloadTicketFiles = { order ->
-                    dashboardViewModel.downloadTicketFiles(context, order)
+                onExportPrintableSheet = { order, format ->
+                    dashboardViewModel.exportPrintableSheet(context, order, format)
                 },
+                onSelectThermalPrinter = { device ->
+                    dashboardViewModel.selectThermalPrinter(context, device)
+                },
+                onSelectPaperWidth = { width ->
+                    dashboardViewModel.setThermalPaperWidth(context, width)
+                },
+                onTestPrintThermal = { header, onResult ->
+                    dashboardViewModel.testPrintThermalPrinter(context, header, onResult)
+                },
+                onPrintOrderBluetooth = { order, onResult ->
+                    dashboardViewModel.printOrderViaBluetooth(context, order, onResult)
+                },
+                onUpdateResellerInfo = { resellerId, fullName, mobile, onDone ->
+                    authViewModel.updateResellerInfo(
+                        resellerId = resellerId,
+                        fullName = fullName,
+                        mobileNumber = mobile,
+                        onSuccess = onDone
+                    )
+                },
+                onUpdateResellerPassword = { resellerId, currentPassword, newPassword, confirmPassword, onDone ->
+                    authViewModel.updateResellerPassword(
+                        resellerId = resellerId,
+                        currentPassword = currentPassword,
+                        newPassword = newPassword,
+                        confirmPassword = confirmPassword,
+                        onSuccess = onDone
+                    )
+                },
+                onClearAccountMessages = { authViewModel.clearResellerAccountMessages() },
                 onNotifyInfo = { message ->
                     dashboardViewModel.notifyResellerInfo(message)
                 },
