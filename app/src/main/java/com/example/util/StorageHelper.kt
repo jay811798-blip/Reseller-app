@@ -1,5 +1,7 @@
 package com.example.util
 
+import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -16,6 +18,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.widget.Toast
 import androidx.core.content.FileProvider
 import com.example.data.local.entity.AdminSettingsEntity
 import com.example.data.local.entity.VoucherOrderEntity
@@ -128,75 +131,6 @@ object StorageHelper {
         }
     }
 
-    suspend fun createSampleReceiptImage(context: Context): Result<String> = withContext(Dispatchers.IO) {
-        val targetDir = File(context.filesDir, "receipts").apply { mkdirs() }
-        val targetFile = File(targetDir, "sample_gcash_receipt_${System.currentTimeMillis()}.jpg")
-        val width = 420
-        val height = 560
-        var bitmap: Bitmap? = null
-        try {
-            bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.RGB_565)
-            val canvas = Canvas(bitmap)
-            canvas.drawColor(Color.rgb(241, 245, 249))
-
-            val headerPaint = Paint().apply {
-                color = Color.rgb(0, 125, 254)
-                style = Paint.Style.FILL
-            }
-            canvas.drawRect(0f, 0f, width.toFloat(), 110f, headerPaint)
-
-            val cardPaint = Paint().apply {
-                color = Color.WHITE
-                style = Paint.Style.FILL
-            }
-            canvas.drawRoundRect(RectF(24f, 80f, width - 24f, height - 30f), 18f, 18f, cardPaint)
-
-            val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.WHITE
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                textSize = 24f
-                textAlign = Paint.Align.CENTER
-            }
-            canvas.drawText("GCash Sample Receipt", width / 2f, 52f, titlePaint)
-
-            val bodyBold = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.rgb(15, 23, 42)
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                textSize = 20f
-                textAlign = Paint.Align.CENTER
-            }
-            val bodyMuted = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.rgb(71, 85, 105)
-                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
-                textSize = 14f
-                textAlign = Paint.Align.CENTER
-            }
-            val stampPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.rgb(22, 163, 74)
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                textSize = 18f
-                textAlign = Paint.Align.CENTER
-            }
-
-            val timeText = SimpleDateFormat("MMM dd, yyyy HH:mm", Locale.US).format(Date())
-            canvas.drawText("Payment Confirmed", width / 2f, 160f, stampPaint)
-            canvas.drawText("Express Send (Sample)", width / 2f, 220f, bodyBold)
-            canvas.drawText("Date: $timeText", width / 2f, 275f, bodyMuted)
-            canvas.drawText("Ref: TEST-${System.currentTimeMillis() % 100000}", width / 2f, 310f, bodyMuted)
-            canvas.drawText("FOR QUICK TESTING ONLY", width / 2f, 420f, bodyBold)
-
-            FileOutputStream(targetFile).use { output ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, RECEIPT_JPEG_QUALITY, output)
-            }
-            Result.success(targetFile.absolutePath)
-        } catch (t: Throwable) {
-            runCatching { targetFile.delete() }
-            Result.failure(IOException("Failed to create sample receipt.", t))
-        } finally {
-            runCatching { bitmap?.recycle() }
-        }
-    }
-
     data class ExportedFilesResult(
         val pdfFileName: String,
         val htmlFileName: String,
@@ -226,7 +160,12 @@ object StorageHelper {
             val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
             val baseName = "vouchers_sheet_order_${order.id}_$timestamp"
             val shareDir = File(context.filesDir, "vouchers").apply { mkdirs() }
-            val stubEntries = order.stubEntries()
+            val stubEntries = runCatching { order.stubEntries() }.getOrDefault(emptyList())
+            if (stubEntries.isEmpty()) {
+                return@withContext Result.failure(
+                    IllegalStateException("No voucher codes found in this order yet.")
+                )
+            }
             val totalPages = ((stubEntries.size - 1).coerceAtLeast(0) / CARDS_PER_PAGE) + 1
 
             when (format) {
@@ -247,15 +186,18 @@ object StorageHelper {
                     val htmlContent = formatPrintableHtml(order)
                     val pdfBytes = sharePdfFile.readBytes()
 
-                    val locationLabel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                        writeBytesToMediaStoreDownloads(context, pdfName, "application/pdf", pdfBytes) &&
-                        writeBytesToMediaStoreDownloads(
-                            context,
-                            htmlName,
-                            "text/html",
-                            htmlContent.toByteArray(Charsets.UTF_8)
-                        )
-                    ) {
+                    val savedToMediaStore = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                        runCatching {
+                            writeBytesToMediaStoreDownloads(context, pdfName, "application/pdf", pdfBytes) &&
+                                writeBytesToMediaStoreDownloads(
+                                    context,
+                                    htmlName,
+                                    "text/html",
+                                    htmlContent.toByteArray(Charsets.UTF_8)
+                                )
+                        }.getOrDefault(false)
+
+                    val locationLabel = if (savedToMediaStore) {
                         "Downloads folder"
                     } else {
                         val downloadsDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
@@ -286,12 +228,14 @@ object StorageHelper {
                     var savedAllToPublicDownloads = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
                     if (savedAllToPublicDownloads) {
                         for (pageFile in pageFiles) {
-                            val ok = writeBytesToMediaStoreDownloads(
-                                context = context,
-                                fileName = pageFile.name,
-                                mimeType = "image/png",
-                                bytes = pageFile.readBytes()
-                            )
+                            val ok = runCatching {
+                                writeBytesToMediaStoreDownloads(
+                                    context = context,
+                                    fileName = pageFile.name,
+                                    mimeType = "image/png",
+                                    bytes = pageFile.readBytes()
+                                )
+                            }.getOrDefault(false)
                             if (!ok) {
                                 savedAllToPublicDownloads = false
                                 break
@@ -324,56 +268,102 @@ object StorageHelper {
                     )
                 }
             }
-        } catch (e: Exception) {
-            Result.failure(e)
+        } catch (t: Throwable) {
+            Result.failure(IOException(t.message ?: "Failed to export voucher sheet.", t))
         }
     }
 
-    fun openOrSharePdf(context: Context, pdfFile: File) {
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            pdfFile
+    fun openOrSharePdf(context: Context, pdfFile: File): Result<Unit> =
+        openOrShareFile(
+            context = context,
+            file = pdfFile,
+            mimeType = "application/pdf",
+            chooserTitle = "Open or Print Voucher Sheet PDF",
+            preferViewFirst = true,
+            noViewerMessage = "PDF saved to Downloads. Install a PDF viewer app to open it externally."
         )
-        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/pdf")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = "application/pdf"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        val chooser = Intent.createChooser(viewIntent, "Open or Print Voucher Sheet PDF").apply {
-            putExtra(Intent.EXTRA_INITIAL_INTENTS, arrayOf(shareIntent))
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        runCatching {
-            context.startActivity(chooser)
-        }
-    }
 
-    fun openOrSharePng(context: Context, pngFile: File) {
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            pngFile
+    fun openOrSharePng(context: Context, pngFile: File): Result<Unit> =
+        openOrShareFile(
+            context = context,
+            file = pngFile,
+            mimeType = "image/png",
+            chooserTitle = "Share or Print Voucher Grid PNG",
+            preferViewFirst = false,
+            noViewerMessage = "PNG sheet saved to Downloads. No compatible viewer or share app found."
         )
-        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "image/png")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = "image/png"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        val chooser = Intent.createChooser(shareIntent, "Share or Print Voucher Grid PNG").apply {
-            putExtra(Intent.EXTRA_INITIAL_INTENTS, arrayOf(viewIntent))
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        runCatching {
-            context.startActivity(chooser)
+
+    private fun openOrShareFile(
+        context: Context,
+        file: File,
+        mimeType: String,
+        chooserTitle: String,
+        preferViewFirst: Boolean,
+        noViewerMessage: String
+    ): Result<Unit> {
+        return try {
+            if (!file.exists() || file.length() <= 0L) {
+                Toast.makeText(context, "Exported file could not be found.", Toast.LENGTH_SHORT).show()
+                return Result.failure(IOException("Exported file is missing."))
+            }
+
+            // Ensure file lives in filesDir/vouchers so FileProvider can always grant a content:// URI
+            val shareDir = File(context.filesDir, "vouchers").apply { mkdirs() }
+            val providerFile = if (file.parentFile?.canonicalPath == shareDir.canonicalPath) {
+                file
+            } else {
+                File(shareDir, file.name).also { target ->
+                    if (!target.exists() || target.length() != file.length()) {
+                        file.copyTo(target, overwrite = true)
+                    }
+                }
+            }
+
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                providerFile
+            )
+            val clipData = ClipData.newRawUri(providerFile.name, uri)
+
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mimeType)
+                this.clipData = clipData
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = mimeType
+                putExtra(Intent.EXTRA_STREAM, uri)
+                this.clipData = clipData
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+
+            val primaryIntent = if (preferViewFirst) viewIntent else shareIntent
+            val secondaryIntent = if (preferViewFirst) shareIntent else viewIntent
+
+            val chooser = Intent.createChooser(primaryIntent, chooserTitle).apply {
+                putExtra(Intent.EXTRA_INITIAL_INTENTS, arrayOf(secondaryIntent))
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+
+            try {
+                context.startActivity(chooser)
+                Result.success(Unit)
+            } catch (_: ActivityNotFoundException) {
+                try {
+                    val fallbackShare = Intent.createChooser(shareIntent, chooserTitle).apply {
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(fallbackShare)
+                    Result.success(Unit)
+                } catch (t: Throwable) {
+                    Toast.makeText(context, noViewerMessage, Toast.LENGTH_LONG).show()
+                    Result.failure(t)
+                }
+            }
+        } catch (t: Throwable) {
+            Toast.makeText(context, noViewerMessage, Toast.LENGTH_LONG).show()
+            Result.failure(t)
         }
     }
 

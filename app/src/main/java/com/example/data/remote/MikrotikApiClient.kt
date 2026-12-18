@@ -1,15 +1,14 @@
 package com.example.data.remote
 
+import com.example.BuildConfig
 import com.example.data.local.entity.BarangayEntity
-import java.io.ByteArrayOutputStream
-import java.io.EOFException
 import java.io.IOException
-import java.io.InputStream
-import java.io.OutputStream
-import java.net.InetSocketAddress
-import java.net.Socket
-import java.security.MessageDigest
+import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Credentials
@@ -75,19 +74,35 @@ interface MikrotikClient {
     )
 }
 
+/**
+ * Routes MikroTik Test Connection and hotspot voucher creation through the configured
+ * backend/API relay (`MIKROTIK_RELAY_BASE_URL` via Secrets/BuildConfig) so RouterOS
+ * API (8728) never assumes direct client-to-8728 TCP sockets.
+ *
+ * When no relay URL is configured:
+ * - RouterOS API (8728) returns a clear configuration/relay error (never opens a raw TCP socket).
+ * - REST API falls back to direct HTTP/HTTPS calls with explicit timeout, auth, and network/CORS errors.
+ */
 class OkHttpMikrotikClient(
     private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
-        .writeTimeout(10, TimeUnit.SECONDS)
-        .build()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .writeTimeout(12, TimeUnit.SECONDS)
+        .build(),
+    private val relayBaseUrl: String = defaultRelayBaseUrl(),
+    private val relayApiKey: String = defaultRelayApiKey()
 ) : MikrotikClient {
 
     override suspend fun testConnection(
         routerIp: String,
         username: String,
         password: String
-    ): MikrotikResult<MikrotikSystemInfo> = testConnectionRest(routerIp, username, password)
+    ): MikrotikResult<MikrotikSystemInfo> = testConnectionWithMode(
+        routerHostPort = routerIp,
+        username = username,
+        password = password,
+        apiMode = BarangayEntity.API_MODE_REST
+    )
 
     override suspend fun createHotspotVoucherUser(
         routerIp: String,
@@ -97,14 +112,15 @@ class OkHttpMikrotikClient(
         profile: String,
         voucherCode: String,
         comment: String
-    ): MikrotikResult<Unit> = createHotspotVoucherUserRest(
-        routerIp = routerIp,
+    ): MikrotikResult<Unit> = createHotspotVoucherUserWithMode(
+        routerHostPort = routerIp,
         username = username,
         password = password,
         server = server,
         profile = profile,
         voucherCode = voucherCode,
-        comment = comment
+        comment = comment,
+        apiMode = BarangayEntity.API_MODE_REST
     )
 
     override suspend fun testConnectionWithMode(
@@ -113,10 +129,41 @@ class OkHttpMikrotikClient(
         password: String,
         apiMode: String
     ): MikrotikResult<MikrotikSystemInfo> {
+        val trimmedHost = routerHostPort.trim()
+        val trimmedUser = username.trim()
+        if (trimmedHost.isEmpty()) {
+            return MikrotikResult.Error("Enter a valid Remote Host / IP & Port.")
+        }
+        if (trimmedUser.isEmpty()) {
+            return MikrotikResult.Error("RouterOS API username is required.")
+        }
+
+        val normalizedRelay = normalizeRelayBaseUrl(relayBaseUrl)
+        if (normalizedRelay != null) {
+            return testConnectionViaRelay(
+                relayUrl = normalizedRelay,
+                routerHostPort = trimmedHost,
+                username = trimmedUser,
+                password = password,
+                apiMode = apiMode
+            )
+        }
+
+        if (relayBaseUrl.isNotBlank()) {
+            return MikrotikResult.Error(
+                "Invalid backend relay URL configured in MIKROTIK_RELAY_BASE_URL. Use a valid http:// or https:// endpoint."
+            )
+        }
+
         return if (apiMode == BarangayEntity.API_MODE_ROUTEROS_8728) {
-            testConnectionBinaryApi(routerHostPort, username, password)
+            val hostPort = parseHostAndPort(trimmedHost, DEFAULT_ROUTEROS_API_PORT)
+                ?: return MikrotikResult.Error("Invalid Host:Port \"$trimmedHost\".")
+            MikrotikResult.Error(
+                "Backend API relay not configured for RouterOS API (8728) at ${hostPort.first}:${hostPort.second}. " +
+                    "Direct TCP 8728 sockets are disabled. Set MIKROTIK_RELAY_BASE_URL in Secrets to route through your backend relay."
+            )
         } else {
-            testConnectionRest(routerHostPort, username, password)
+            testConnectionRestDirect(trimmedHost, trimmedUser, password)
         }
     }
 
@@ -130,20 +177,47 @@ class OkHttpMikrotikClient(
         comment: String,
         apiMode: String
     ): MikrotikResult<Unit> {
-        return if (apiMode == BarangayEntity.API_MODE_ROUTEROS_8728) {
-            createHotspotVoucherUserBinaryApi(
-                routerHostPort = routerHostPort,
-                username = username,
+        val trimmedHost = routerHostPort.trim()
+        val trimmedUser = username.trim()
+        if (trimmedHost.isEmpty()) {
+            return MikrotikResult.Error("Enter a valid Remote Host / IP & Port.")
+        }
+        if (trimmedUser.isEmpty()) {
+            return MikrotikResult.Error("RouterOS API username is required.")
+        }
+
+        val normalizedRelay = normalizeRelayBaseUrl(relayBaseUrl)
+        if (normalizedRelay != null) {
+            return createHotspotVoucherUserViaRelay(
+                relayUrl = normalizedRelay,
+                routerHostPort = trimmedHost,
+                username = trimmedUser,
                 password = password,
                 server = server,
                 profile = profile,
                 voucherCode = voucherCode,
-                comment = comment
+                comment = comment,
+                apiMode = apiMode
+            )
+        }
+
+        if (relayBaseUrl.isNotBlank()) {
+            return MikrotikResult.Error(
+                "Invalid backend relay URL configured in MIKROTIK_RELAY_BASE_URL. Use a valid http:// or https:// endpoint."
+            )
+        }
+
+        return if (apiMode == BarangayEntity.API_MODE_ROUTEROS_8728) {
+            val hostPort = parseHostAndPort(trimmedHost, DEFAULT_ROUTEROS_API_PORT)
+                ?: return MikrotikResult.Error("Invalid Host:Port \"$trimmedHost\".")
+            MikrotikResult.Error(
+                "Backend API relay not configured for RouterOS API (8728) at ${hostPort.first}:${hostPort.second}. " +
+                    "Direct TCP 8728 sockets are disabled. Set MIKROTIK_RELAY_BASE_URL in Secrets to generate tickets via your backend relay."
             )
         } else {
-            createHotspotVoucherUserRest(
-                routerIp = routerHostPort,
-                username = username,
+            createHotspotVoucherUserRestDirect(
+                routerIp = trimmedHost,
+                username = trimmedUser,
                 password = password,
                 server = server,
                 profile = profile,
@@ -153,20 +227,210 @@ class OkHttpMikrotikClient(
         }
     }
 
-    private suspend fun testConnectionRest(
+    private suspend fun testConnectionViaRelay(
+        relayUrl: String,
+        routerHostPort: String,
+        username: String,
+        password: String,
+        apiMode: String
+    ): MikrotikResult<MikrotikSystemInfo> = withContext(Dispatchers.IO) {
+        val targetValidationError = validateTargetForMode(routerHostPort, apiMode)
+        if (targetValidationError != null) {
+            return@withContext MikrotikResult.Error(targetValidationError)
+        }
+
+        val parsedHostPort = if (apiMode == BarangayEntity.API_MODE_ROUTEROS_8728) {
+            parseHostAndPort(routerHostPort, DEFAULT_ROUTEROS_API_PORT)
+        } else {
+            null
+        }
+
+        val payload = JSONObject().apply {
+            put("hostPort", routerHostPort)
+            if (parsedHostPort != null) {
+                put("host", parsedHostPort.first)
+                put("port", parsedHostPort.second)
+            }
+            put("apiMode", apiMode)
+            put("username", username)
+            put("password", password)
+        }.toString()
+
+        val request = buildRelayRequest(
+            url = "$relayUrl$RELAY_TEST_PATH",
+            jsonPayload = payload
+        )
+
+        return@withContext try {
+            client.newCall(request).execute().use { response ->
+                val rawBody = response.body?.string().orEmpty()
+                val json = runCatching { JSONObject(rawBody) }.getOrNull()
+                if (!response.isSuccessful) {
+                    return@use MikrotikResult.Error(
+                        formatHttpError(
+                            code = response.code,
+                            rawBody = rawBody,
+                            target = routerHostPort,
+                            viaRelay = true
+                        )
+                    )
+                }
+
+                val hasExplicitFailure = json != null && (
+                    (json.has("ok") && !json.optBoolean("ok", true)) ||
+                        (json.has("success") && !json.optBoolean("success", true))
+                    )
+                if (hasExplicitFailure) {
+                    return@use MikrotikResult.Error(
+                        formatRelayJsonError(json, routerHostPort)
+                    )
+                }
+
+                val dataObj = json?.optJSONObject("data")
+                    ?: json?.optJSONObject("resource")
+                    ?: json
+                val boardName = dataObj?.optString("boardName")
+                    ?.ifBlank { dataObj.optString("board-name") }
+                    ?.ifBlank { dataObj.optString("board") }
+                    .orEmpty()
+                    .ifBlank { "MikroTik Router" }
+                val version = dataObj?.optString("version")
+                    .orEmpty()
+                    .ifBlank {
+                        if (apiMode == BarangayEntity.API_MODE_ROUTEROS_8728) {
+                            "RouterOS API via relay"
+                        } else {
+                            "RouterOS REST via relay"
+                        }
+                    }
+                val platform = dataObj?.optString("platform")
+                    .orEmpty()
+                    .ifBlank { "MikroTik" }
+
+                MikrotikResult.Success(
+                    MikrotikSystemInfo(
+                        boardName = boardName,
+                        version = version,
+                        platform = platform
+                    )
+                )
+            }
+        } catch (e: IOException) {
+            MikrotikResult.Error(
+                classifyNetworkError(
+                    error = e,
+                    target = routerHostPort,
+                    viaRelay = true
+                )
+            )
+        }
+    }
+
+    private suspend fun createHotspotVoucherUserViaRelay(
+        relayUrl: String,
+        routerHostPort: String,
+        username: String,
+        password: String,
+        server: String,
+        profile: String,
+        voucherCode: String,
+        comment: String,
+        apiMode: String
+    ): MikrotikResult<Unit> = withContext(Dispatchers.IO) {
+        val targetValidationError = validateTargetForMode(routerHostPort, apiMode)
+        if (targetValidationError != null) {
+            return@withContext MikrotikResult.Error(targetValidationError)
+        }
+
+        val parsedHostPort = if (apiMode == BarangayEntity.API_MODE_ROUTEROS_8728) {
+            parseHostAndPort(routerHostPort, DEFAULT_ROUTEROS_API_PORT)
+        } else {
+            null
+        }
+
+        val payload = JSONObject().apply {
+            put("hostPort", routerHostPort)
+            if (parsedHostPort != null) {
+                put("host", parsedHostPort.first)
+                put("port", parsedHostPort.second)
+            }
+            put("apiMode", apiMode)
+            put("username", username)
+            put("password", password)
+            put("server", server.ifBlank { "all" })
+            put("profile", profile)
+            put("name", voucherCode)
+            put("voucherCode", voucherCode)
+            put("comment", comment)
+        }.toString()
+
+        val request = buildRelayRequest(
+            url = "$relayUrl$RELAY_CREATE_USER_PATH",
+            jsonPayload = payload
+        )
+
+        return@withContext try {
+            client.newCall(request).execute().use { response ->
+                val rawBody = response.body?.string().orEmpty()
+                val json = runCatching { JSONObject(rawBody) }.getOrNull()
+                if (!response.isSuccessful) {
+                    return@use MikrotikResult.Error(
+                        formatHttpError(
+                            code = response.code,
+                            rawBody = rawBody,
+                            target = routerHostPort,
+                            viaRelay = true
+                        )
+                    )
+                }
+                val hasExplicitFailure = json != null && (
+                    (json.has("ok") && !json.optBoolean("ok", true)) ||
+                        (json.has("success") && !json.optBoolean("success", true))
+                    )
+                if (hasExplicitFailure) {
+                    return@use MikrotikResult.Error(
+                        formatRelayJsonError(json, routerHostPort)
+                    )
+                }
+                MikrotikResult.Success(Unit)
+            }
+        } catch (e: IOException) {
+            MikrotikResult.Error(
+                classifyNetworkError(
+                    error = e,
+                    target = routerHostPort,
+                    viaRelay = true
+                )
+            )
+        }
+    }
+
+    private fun buildRelayRequest(url: String, jsonPayload: String): Request {
+        return Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .header("X-Requested-With", "HotspotVoucherApp")
+            .apply {
+                val key = relayApiKey.trim()
+                if (key.isNotEmpty()) {
+                    header("Authorization", "Bearer $key")
+                }
+            }
+            .post(jsonPayload.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+    }
+
+    private suspend fun testConnectionRestDirect(
         routerIp: String,
         username: String,
         password: String
     ): MikrotikResult<MikrotikSystemInfo> = withContext(Dispatchers.IO) {
         val baseUrl = normalizeBaseUrl(routerIp)
             ?: return@withContext MikrotikResult.Error("Invalid Router Host/IP or URL: \"$routerIp\"")
-        if (username.isBlank()) {
-            return@withContext MikrotikResult.Error("RouterOS API username is required.")
-        }
 
         val request = Request.Builder()
             .url("$baseUrl/rest/system/resource")
-            .header("Authorization", Credentials.basic(username.trim(), password))
+            .header("Authorization", Credentials.basic(username, password))
             .header("Accept", "application/json")
             .get()
             .build()
@@ -176,7 +440,12 @@ class OkHttpMikrotikClient(
                 val rawBody = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     return@use MikrotikResult.Error(
-                        formatHttpError(response.code, rawBody, routerIp)
+                        formatHttpError(
+                            code = response.code,
+                            rawBody = rawBody,
+                            target = routerIp,
+                            viaRelay = false
+                        )
                     )
                 }
                 val json = runCatching { JSONObject(rawBody) }.getOrNull()
@@ -190,12 +459,16 @@ class OkHttpMikrotikClient(
             }
         } catch (e: IOException) {
             MikrotikResult.Error(
-                "Could not reach MikroTik REST API at $routerIp (${e.message ?: "unreachable"})."
+                classifyNetworkError(
+                    error = e,
+                    target = routerIp,
+                    viaRelay = false
+                )
             )
         }
     }
 
-    private suspend fun createHotspotVoucherUserRest(
+    private suspend fun createHotspotVoucherUserRestDirect(
         routerIp: String,
         username: String,
         password: String,
@@ -206,9 +479,6 @@ class OkHttpMikrotikClient(
     ): MikrotikResult<Unit> = withContext(Dispatchers.IO) {
         val baseUrl = normalizeBaseUrl(routerIp)
             ?: return@withContext MikrotikResult.Error("Invalid Router Host/IP or URL: \"$routerIp\"")
-        if (username.isBlank()) {
-            return@withContext MikrotikResult.Error("RouterOS API username is required.")
-        }
 
         val payload = JSONObject().apply {
             put("server", server.ifBlank { "all" })
@@ -220,7 +490,7 @@ class OkHttpMikrotikClient(
 
         val request = Request.Builder()
             .url("$baseUrl/rest/ip/hotspot/user")
-            .header("Authorization", Credentials.basic(username.trim(), password))
+            .header("Authorization", Credentials.basic(username, password))
             .header("Accept", "application/json")
             .post(payload.toRequestBody(JSON_MEDIA_TYPE))
             .build()
@@ -230,291 +500,66 @@ class OkHttpMikrotikClient(
                 val rawBody = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     return@use MikrotikResult.Error(
-                        formatHttpError(response.code, rawBody, routerIp)
+                        formatHttpError(
+                            code = response.code,
+                            rawBody = rawBody,
+                            target = routerIp,
+                            viaRelay = false
+                        )
                     )
                 }
                 MikrotikResult.Success(Unit)
             }
         } catch (e: IOException) {
             MikrotikResult.Error(
-                "Could not reach MikroTik REST API at $routerIp (${e.message ?: "connection failed"})."
-            )
-        }
-    }
-
-    private suspend fun testConnectionBinaryApi(
-        routerHostPort: String,
-        username: String,
-        password: String
-    ): MikrotikResult<MikrotikSystemInfo> = withContext(Dispatchers.IO) {
-        val (host, port) = parseHostAndPort(routerHostPort, DEFAULT_ROUTEROS_API_PORT)
-            ?: return@withContext MikrotikResult.Error("Invalid Host:Port \"$routerHostPort\".")
-        if (username.isBlank()) {
-            return@withContext MikrotikResult.Error("RouterOS API username is required.")
-        }
-
-        return@withContext try {
-            Socket().use { socket ->
-                socket.connect(InetSocketAddress(host, port), SOCKET_TIMEOUT_MS)
-                socket.soTimeout = SOCKET_TIMEOUT_MS
-                val input = socket.getInputStream()
-                val output = socket.getOutputStream()
-
-                loginBinaryApi(input, output, username.trim(), password)
-                    ?.let { err -> return@use MikrotikResult.Error(err) }
-
-                writeSentence(output, listOf("/system/resource/print"))
-                val sentences = readSentencesUntilDone(input)
-                val trap = sentences.firstOrNull { it.type == "!trap" || it.type == "!fatal" }
-                if (trap != null) {
-                    return@use MikrotikResult.Error(
-                        trap.attributes["message"] ?: "RouterOS API error querying system resource."
-                    )
-                }
-                val infoAttrs = sentences.firstOrNull { it.type == "!re" }?.attributes.orEmpty()
-                MikrotikResult.Success(
-                    MikrotikSystemInfo(
-                        boardName = infoAttrs["board-name"].orEmpty().ifBlank { "MikroTik hEX" },
-                        version = infoAttrs["version"].orEmpty().ifBlank { "RouterOS API" },
-                        platform = infoAttrs["platform"].orEmpty().ifBlank { "MikroTik" }
-                    )
+                classifyNetworkError(
+                    error = e,
+                    target = routerIp,
+                    viaRelay = false
                 )
-            }
-        } catch (e: IOException) {
-            MikrotikResult.Error(
-                "Could not reach RouterOS API at $host:$port (${e.message ?: "connection failed"})."
             )
         }
     }
 
-    private suspend fun createHotspotVoucherUserBinaryApi(
-        routerHostPort: String,
-        username: String,
-        password: String,
-        server: String,
-        profile: String,
-        voucherCode: String,
-        comment: String
-    ): MikrotikResult<Unit> = withContext(Dispatchers.IO) {
-        val (host, port) = parseHostAndPort(routerHostPort, DEFAULT_ROUTEROS_API_PORT)
-            ?: return@withContext MikrotikResult.Error("Invalid Host:Port \"$routerHostPort\".")
-        if (username.isBlank()) {
-            return@withContext MikrotikResult.Error("RouterOS API username is required.")
-        }
-
-        return@withContext try {
-            Socket().use { socket ->
-                socket.connect(InetSocketAddress(host, port), SOCKET_TIMEOUT_MS)
-                socket.soTimeout = SOCKET_TIMEOUT_MS
-                val input = socket.getInputStream()
-                val output = socket.getOutputStream()
-
-                loginBinaryApi(input, output, username.trim(), password)
-                    ?.let { err -> return@use MikrotikResult.Error(err) }
-
-                writeSentence(
-                    output,
-                    listOf(
-                        "/ip/hotspot/user/add",
-                        "=server=${server.ifBlank { "all" }}",
-                        "=profile=$profile",
-                        "=name=$voucherCode",
-                        "=password=$voucherCode",
-                        "=comment=$comment"
-                    )
-                )
-                val sentences = readSentencesUntilDone(input)
-                val trap = sentences.firstOrNull { it.type == "!trap" || it.type == "!fatal" }
-                if (trap != null) {
-                    return@use MikrotikResult.Error(
-                        trap.attributes["message"] ?: "Failed to create hotspot user on RouterOS API."
-                    )
-                }
-                MikrotikResult.Success(Unit)
+    private fun validateTargetForMode(hostPort: String, apiMode: String): String? {
+        return if (apiMode == BarangayEntity.API_MODE_ROUTEROS_8728) {
+            if (parseHostAndPort(hostPort, DEFAULT_ROUTEROS_API_PORT) == null) {
+                "Invalid Host:Port \"$hostPort\"."
+            } else {
+                null
             }
-        } catch (e: IOException) {
-            MikrotikResult.Error(
-                "Could not reach RouterOS API at $host:$port (${e.message ?: "connection failed"})."
-            )
-        }
-    }
-
-    private fun loginBinaryApi(
-        input: InputStream,
-        output: OutputStream,
-        username: String,
-        password: String
-    ): String? {
-        writeSentence(
-            output,
-            listOf("/login", "=name=$username", "=password=$password")
-        )
-        val reply = readSentencesUntilDone(input)
-        val trap = reply.firstOrNull { it.type == "!trap" || it.type == "!fatal" }
-        if (trap != null) {
-            return trap.attributes["message"] ?: "RouterOS API authentication failed."
-        }
-        val done = reply.firstOrNull { it.type == "!done" }
-        val challengeHex = done?.attributes?.get("ret")
-        if (!challengeHex.isNullOrBlank()) {
-            val challengeBytes = hexToBytes(challengeHex)
-            val md5 = MessageDigest.getInstance("MD5").apply {
-                update(0)
-                update(password.toByteArray(Charsets.UTF_8))
-                update(challengeBytes)
-            }.digest()
-            val responseHex = "00" + md5.joinToString("") { "%02x".format(it) }
-            writeSentence(
-                output,
-                listOf("/login", "=name=$username", "=response=$responseHex")
-            )
-            val challengeReply = readSentencesUntilDone(input)
-            val challengeTrap = challengeReply.firstOrNull { it.type == "!trap" || it.type == "!fatal" }
-            if (challengeTrap != null) {
-                return challengeTrap.attributes["message"] ?: "RouterOS legacy challenge login failed."
+        } else {
+            if (normalizeBaseUrl(hostPort) == null) {
+                "Invalid Router Host/IP or URL: \"$hostPort\""
+            } else {
+                null
             }
         }
-        return null
-    }
-
-    private data class ApiSentence(
-        val type: String,
-        val attributes: Map<String, String>
-    )
-
-    private fun writeSentence(output: OutputStream, words: List<String>) {
-        val buffer = ByteArrayOutputStream()
-        for (word in words) {
-            val wordBytes = word.toByteArray(Charsets.UTF_8)
-            writeWordLength(buffer, wordBytes.size)
-            buffer.write(wordBytes)
-        }
-        buffer.write(0)
-        output.write(buffer.toByteArray())
-        output.flush()
-    }
-
-    private fun readSentencesUntilDone(input: InputStream): List<ApiSentence> {
-        val result = mutableListOf<ApiSentence>()
-        while (true) {
-            val words = readSentenceWords(input) ?: break
-            if (words.isEmpty()) continue
-            val type = words.first()
-            val attrs = mutableMapOf<String, String>()
-            for (word in words.drop(1)) {
-                if (word.startsWith("=")) {
-                    val eqIdx = word.indexOf('=', startIndex = 1)
-                    if (eqIdx > 1) {
-                        attrs[word.substring(1, eqIdx)] = word.substring(eqIdx + 1)
-                    }
-                }
-            }
-            result.add(ApiSentence(type = type, attributes = attrs))
-            if (type == "!done" || type == "!fatal") break
-        }
-        return result
-    }
-
-    private fun readSentenceWords(input: InputStream): List<String>? {
-        val words = mutableListOf<String>()
-        while (true) {
-            val len = readWordLength(input)
-            if (len == 0) {
-                return words
-            }
-            val data = ByteArray(len)
-            var offset = 0
-            while (offset < len) {
-                val read = input.read(data, offset, len - offset)
-                if (read < 0) throw EOFException("Unexpected end of RouterOS API stream")
-                offset += read
-            }
-            words.add(String(data, Charsets.UTF_8))
-        }
-    }
-
-    private fun writeWordLength(out: ByteArrayOutputStream, len: Int) {
-        when {
-            len < 0x80 -> out.write(len)
-            len < 0x4000 -> {
-                val v = len or 0x8000
-                out.write((v shr 8) and 0xFF)
-                out.write(v and 0xFF)
-            }
-            len < 0x200000 -> {
-                val v = len or 0xC00000
-                out.write((v shr 16) and 0xFF)
-                out.write((v shr 8) and 0xFF)
-                out.write(v and 0xFF)
-            }
-            len < 0x10000000 -> {
-                val v = len or 0xE0000000.toInt()
-                out.write((v shr 24) and 0xFF)
-                out.write((v shr 16) and 0xFF)
-                out.write((v shr 8) and 0xFF)
-                out.write(v and 0xFF)
-            }
-            else -> {
-                out.write(0xF0)
-                out.write((len shr 24) and 0xFF)
-                out.write((len shr 16) and 0xFF)
-                out.write((len shr 8) and 0xFF)
-                out.write(len and 0xFF)
-            }
-        }
-    }
-
-    private fun readWordLength(input: InputStream): Int {
-        val b0 = input.read()
-        if (b0 < 0) throw EOFException("RouterOS API socket closed")
-        return when {
-            (b0 and 0x80) == 0 -> b0
-            (b0 and 0xC0) == 0x80 -> {
-                val b1 = readByte(input)
-                ((b0 and 0x3F) shl 8) or b1
-            }
-            (b0 and 0xE0) == 0xC0 -> {
-                val b1 = readByte(input)
-                val b2 = readByte(input)
-                ((b0 and 0x1F) shl 16) or (b1 shl 8) or b2
-            }
-            (b0 and 0xF0) == 0xE0 -> {
-                val b1 = readByte(input)
-                val b2 = readByte(input)
-                val b3 = readByte(input)
-                ((b0 and 0x0F) shl 24) or (b1 shl 16) or (b2 shl 8) or b3
-            }
-            else -> {
-                val b1 = readByte(input)
-                val b2 = readByte(input)
-                val b3 = readByte(input)
-                val b4 = readByte(input)
-                (b1 shl 24) or (b2 shl 16) or (b3 shl 8) or b4
-            }
-        }
-    }
-
-    private fun readByte(input: InputStream): Int {
-        val b = input.read()
-        if (b < 0) throw EOFException("RouterOS API socket closed")
-        return b
-    }
-
-    private fun hexToBytes(hex: String): ByteArray {
-        val clean = hex.trim()
-        val out = ByteArray(clean.length / 2)
-        var i = 0
-        while (i + 1 < clean.length) {
-            out[i / 2] = clean.substring(i, i + 2).toInt(16).toByte()
-            i += 2
-        }
-        return out
     }
 
     companion object {
         const val DEFAULT_ROUTEROS_API_PORT = 8728
-        private const val SOCKET_TIMEOUT_MS = 6_000
+        const val RELAY_TEST_PATH = "/api/mikrotik/test"
+        const val RELAY_CREATE_USER_PATH = "/api/mikrotik/hotspot/users"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        private fun defaultRelayBaseUrl(): String {
+            val raw = runCatching { BuildConfig.MIKROTIK_RELAY_BASE_URL }.getOrDefault("").trim()
+            return if (raw.startsWith("YOUR_", ignoreCase = true)) "" else raw
+        }
+
+        private fun defaultRelayApiKey(): String {
+            val raw = runCatching { BuildConfig.MIKROTIK_RELAY_API_KEY }.getOrDefault("").trim()
+            return if (raw.startsWith("YOUR_", ignoreCase = true)) "" else raw
+        }
+
+        fun normalizeRelayBaseUrl(relayUrl: String): String? {
+            val trimmed = relayUrl.trim().trimEnd('/')
+            if (trimmed.isEmpty()) return null
+            val parsed = trimmed.toHttpUrlOrNull() ?: return null
+            if (parsed.scheme != "http" && parsed.scheme != "https") return null
+            return parsed.toString().trimEnd('/')
+        }
 
         fun parseHostAndPort(
             hostPortInput: String,
@@ -548,20 +593,96 @@ class OkHttpMikrotikClient(
             } else {
                 "http://$trimmed"
             }
-            return withScheme.toHttpUrlOrNull()?.toString()?.trimEnd('/')
+            val parsed = withScheme.toHttpUrlOrNull() ?: return null
+            if (parsed.scheme != "http" && parsed.scheme != "https") return null
+            return parsed.toString().trimEnd('/')
         }
 
-        private fun formatHttpError(code: Int, rawBody: String, routerIp: String): String {
-            val detail = runCatching {
-                val obj = JSONObject(rawBody)
-                obj.optString("detail").ifBlank { obj.optString("message") }
-            }.getOrNull().orEmpty()
+        private fun formatRelayJsonError(json: JSONObject, target: String): String {
+            val errorCode = json.optString("code")
+                .ifBlank { json.optString("errorCode") }
+                .uppercase()
+            val message = json.optString("error")
+                .ifBlank { json.optString("message") }
+                .ifBlank { json.optString("detail") }
+                .trim()
+            return when {
+                errorCode.contains("TIMEOUT") || message.contains("timed out", ignoreCase = true) ||
+                    message.contains("timeout", ignoreCase = true) ->
+                    "Connection timeout via relay reaching $target${if (message.isNotBlank()) ": $message" else "."}"
+                errorCode.contains("AUTH") || message.contains("cannot log in", ignoreCase = true) ||
+                    message.contains("invalid user", ignoreCase = true) ||
+                    message.contains("unauthorized", ignoreCase = true) ->
+                    "Authentication error for $target${if (message.isNotBlank()) ": $message" else ". Check API username and password."}"
+                errorCode.contains("CORS") || errorCode.contains("NETWORK") ||
+                    message.contains("cors", ignoreCase = true) ->
+                    "Network/CORS error via relay for $target${if (message.isNotBlank()) ": $message" else "."}"
+                message.isNotBlank() ->
+                    "Relay error for $target: $message"
+                else ->
+                    "Relay request failed for $target. Verify router settings and tunnel status."
+            }
+        }
+
+        internal fun classifyNetworkError(
+            error: IOException,
+            target: String,
+            viaRelay: Boolean
+        ): String {
+            val detail = error.message.orEmpty().trim()
+            val scope = if (viaRelay) "backend relay" else "MikroTik REST API"
+            return when {
+                error is SocketTimeoutException || error is InterruptedIOException ||
+                    detail.contains("timeout", ignoreCase = true) ->
+                    "Connection timeout reaching $target via $scope. Check tunnel availability, port, and firewall rules."
+                detail.contains("cors", ignoreCase = true) ->
+                    "Network/CORS error reaching $target via $scope. Ensure your relay allows this client origin and responds to preflight requests."
+                error is UnknownHostException ->
+                    "Network/DNS error: could not resolve host while reaching $target via $scope."
+                error is ConnectException ->
+                    "Network error: connection refused reaching $target via $scope. Confirm the relay/router service is running."
+                error is SSLException ->
+                    "Network/TLS error reaching $target via $scope. Verify HTTPS certificate configuration."
+                else ->
+                    "Network/CORS error reaching $target via $scope${if (detail.isNotBlank()) " ($detail)" else ""}. Check connectivity or configure MIKROTIK_RELAY_BASE_URL."
+            }
+        }
+
+        private fun formatHttpError(
+            code: Int,
+            rawBody: String,
+            target: String,
+            viaRelay: Boolean
+        ): String {
+            val json = runCatching { JSONObject(rawBody) }.getOrNull()
+            val detail = json?.let {
+                it.optString("detail")
+                    .ifBlank { it.optString("error") }
+                    .ifBlank { it.optString("message") }
+            }.orEmpty().trim()
 
             return when (code) {
-                401, 403 -> "Authentication failed (HTTP $code). Check RouterOS API username and password."
-                404 -> "REST API not found at $routerIp (HTTP 404). Ensure RouterOS v7.1+ REST API is enabled."
+                401, 403 -> {
+                    val subject = if (viaRelay) "RouterOS credentials or relay API key" else "RouterOS API username and password"
+                    "Authentication error (HTTP $code) for $target. Check $subject."
+                }
+                404 -> {
+                    if (viaRelay) {
+                        "Relay endpoint not found (HTTP 404). Verify MIKROTIK_RELAY_BASE_URL supports $RELAY_TEST_PATH and $RELAY_CREATE_USER_PATH."
+                    } else {
+                        "REST API not found at $target (HTTP 404). Ensure RouterOS v7.1+ REST API is enabled."
+                    }
+                }
+                408, 504 -> {
+                    "Connection timeout (HTTP $code) reaching $target${if (detail.isNotBlank()) ": $detail" else "."}"
+                }
+                502, 503 -> {
+                    "Network/CORS error (HTTP $code) reaching $target${if (detail.isNotBlank()) ": $detail" else ". Backend relay or router tunnel is unreachable."}"
+                }
                 else -> buildString {
-                    append("MikroTik returned HTTP $code")
+                    append(if (viaRelay) "Relay returned HTTP $code" else "MikroTik returned HTTP $code")
+                    append(" for ")
+                    append(target)
                     if (detail.isNotBlank()) {
                         append(": ")
                         append(detail)

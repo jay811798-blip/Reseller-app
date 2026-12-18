@@ -956,9 +956,7 @@ class ExampleRobolectricTest {
         assertTrue(bounds.outWidth in 1..600)
         assertTrue(bounds.outHeight in 1..1200)
 
-        // 2. Quick sample receipt generator produces valid small JPEG
-        val samplePath = StorageHelper.createSampleReceiptImage(context).getOrThrow()
-        assertNotNull(StorageHelper.safeExistingFile(samplePath))
+        // 2. Missing/revoked receipt file path resolves cleanly to null
         assertEquals(null, StorageHelper.safeExistingFile("/missing/revoked/receipt.jpg"))
 
         // 3. Malformed JSON, negative quantity, NaN price, and missing receipt never crash parsing
@@ -991,5 +989,186 @@ class ExampleRobolectricTest {
         assertEquals(2, corruptedOrder.stubEntries().size)
         assertTrue(corruptedOrder.itemizedSummaryText().contains("Total: 0 pcs"))
         assertEquals(emptyList<com.example.data.local.entity.OrderLineItem>(), VoucherOrderEntity.decodeLineItems("[null, 42]"))
+    }
+
+    @Test
+    fun `file export viewer fallbacks and bluetooth safety guards never throw on missing files or unavailable adapter`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        // 1. Missing file open/share returns Result.failure gracefully without throwing
+        val missingPdf = File(context.filesDir, "vouchers/does_not_exist.pdf")
+        assertTrue(StorageHelper.openOrSharePdf(context, missingPdf).isFailure)
+        assertTrue(StorageHelper.openOrSharePng(context, missingPdf).isFailure)
+
+        // 2. Empty voucher batch returns Result.failure cleanly instead of crashing PDF/PNG writer
+        val emptyOrder = VoucherOrderEntity(
+            id = 200L,
+            resellerId = 1L,
+            resellerName = "Test Reseller",
+            resellerMobileNumber = "09170001111",
+            promoId = 1L,
+            promoTitle = "₱10 - 1 Hour",
+            mikrotikProfile = "1hr",
+            unitPrice = 10.0,
+            quantity = 0,
+            totalPrice = 0.0,
+            commissionPercent = 10.0,
+            discountAmount = 0.0,
+            netAmountToPay = 0.0,
+            gcashRefNumber = "",
+            receiptImagePath = null,
+            status = VoucherOrderEntity.STATUS_APPROVED,
+            generatedCodes = ""
+        )
+        assertTrue(StorageHelper.exportVoucherSheet(context, emptyOrder, StorageHelper.SheetExportFormat.PDF).isFailure)
+        assertEquals(emptyList<String>(), EscPosThermalPrinter.formatThermalPreviewLines(emptyOrder, ThermalPaperWidth.MM_58))
+
+        // 3. Bluetooth helper methods never crash when adapter/permissions are unavailable
+        val paired = EscPosThermalPrinter.getPairedPrinters(context)
+        assertTrue(paired.isEmpty())
+        var discoveryFinishedCalled = false
+        val stopDiscovery = EscPosThermalPrinter.startDiscovery(
+            context = context,
+            onDeviceFound = {},
+            onDiscoveryFinished = { discoveryFinishedCalled = true }
+        )
+        stopDiscovery()
+        assertTrue(discoveryFinishedCalled)
+
+        val printResult = EscPosThermalPrinter.sendBytesToPrinter(
+            context = context,
+            deviceAddress = "00:11:22:33:44:55",
+            bytes = byteArrayOf(0x1B, 0x40)
+        )
+        assertTrue(printResult.isFailure)
+    }
+
+    @Test
+    fun `mikrotik client routes 8728 and voucher creation through backend relay and classifies errors`() = runTest {
+        // 1. Without relay configured, 8728 must NOT open direct TCP socket and must return clear relay error
+        val noRelayClient = OkHttpMikrotikClient(relayBaseUrl = "", relayApiKey = "")
+        val directBlocked = noRelayClient.testConnectionWithMode(
+            routerHostPort = "tunnel2.mozitechsvc.com:53760",
+            username = "voucher_hex",
+            password = "secret",
+            apiMode = BarangayEntity.API_MODE_ROUTEROS_8728
+        )
+        assertTrue(directBlocked is MikrotikResult.Error)
+        assertTrue((directBlocked as MikrotikResult.Error).message.contains("relay", ignoreCase = true))
+
+        // 2. Local test HTTP relay server verifying JSON payload, auth header, success, timeout, auth & network/CORS errors
+        val receivedPaths = mutableListOf<String>()
+        val receivedAuth = mutableListOf<String?>()
+        val receivedBodies = mutableListOf<String>()
+        var nextStatusCode = 200
+        var nextResponseBody = """{"ok":true,"boardName":"hEX S","version":"7.16","platform":"MikroTik"}"""
+
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/api/mikrotik/") { exchange ->
+            receivedPaths.add(exchange.requestURI.path)
+            receivedAuth.add(exchange.requestHeaders.getFirst("Authorization"))
+            receivedBodies.add(exchange.requestBody.bufferedReader(Charsets.UTF_8).readText())
+            val bytes = nextResponseBody.toByteArray(Charsets.UTF_8)
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(nextStatusCode, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+
+        try {
+            val baseUrl = "http://127.0.0.1:${server.address.port}"
+            val relayClient = OkHttpMikrotikClient(relayBaseUrl = baseUrl, relayApiKey = "test-relay-token")
+
+            // Success Test Connection (8728 routed via HTTP relay)
+            val testOk = relayClient.testConnectionWithMode(
+                routerHostPort = "tunnel2.mozitechsvc.com:53760",
+                username = "voucher_hex",
+                password = "pw1",
+                apiMode = BarangayEntity.API_MODE_ROUTEROS_8728
+            )
+            assertTrue(testOk is MikrotikResult.Success)
+            val info = (testOk as MikrotikResult.Success).data
+            assertEquals("hEX S", info.boardName)
+            assertEquals("7.16", info.version)
+            assertEquals(OkHttpMikrotikClient.RELAY_TEST_PATH, receivedPaths.last())
+            assertEquals("Bearer test-relay-token", receivedAuth.last())
+            val testPayload = org.json.JSONObject(receivedBodies.last())
+            assertEquals("tunnel2.mozitechsvc.com", testPayload.getString("host"))
+            assertEquals(53760, testPayload.getInt("port"))
+            assertEquals(BarangayEntity.API_MODE_ROUTEROS_8728, testPayload.getString("apiMode"))
+
+            // Success voucher creation via relay
+            nextResponseBody = """{"ok":true}"""
+            val createOk = relayClient.createHotspotVoucherUserWithMode(
+                routerHostPort = "tunnel2.mozitechsvc.com:53760",
+                username = "voucher_hex",
+                password = "pw1",
+                server = "hotspot1",
+                profile = "1hr-10php",
+                voucherCode = "AB12CD",
+                comment = "vc-10",
+                apiMode = BarangayEntity.API_MODE_ROUTEROS_8728
+            )
+            assertTrue(createOk is MikrotikResult.Success)
+            assertEquals(OkHttpMikrotikClient.RELAY_CREATE_USER_PATH, receivedPaths.last())
+            val createPayload = org.json.JSONObject(receivedBodies.last())
+            assertEquals("AB12CD", createPayload.getString("voucherCode"))
+            assertEquals("1hr-10php", createPayload.getString("profile"))
+            assertEquals("hotspot1", createPayload.getString("server"))
+
+            // Auth error (401)
+            nextStatusCode = 401
+            nextResponseBody = """{"error":"Invalid credentials"}"""
+            val authErr = relayClient.testConnectionWithMode(
+                routerHostPort = "tunnel2.mozitechsvc.com:53760",
+                username = "bad",
+                password = "bad",
+                apiMode = BarangayEntity.API_MODE_ROUTEROS_8728
+            )
+            assertTrue(authErr is MikrotikResult.Error)
+            assertTrue((authErr as MikrotikResult.Error).message.contains("Authentication error", ignoreCase = true))
+
+            // Timeout error (504)
+            nextStatusCode = 504
+            nextResponseBody = """{"error":"Gateway timeout"}"""
+            val timeoutErr = relayClient.testConnectionWithMode(
+                routerHostPort = "tunnel2.mozitechsvc.com:53760",
+                username = "voucher_hex",
+                password = "pw1",
+                apiMode = BarangayEntity.API_MODE_ROUTEROS_8728
+            )
+            assertTrue(timeoutErr is MikrotikResult.Error)
+            assertTrue((timeoutErr as MikrotikResult.Error).message.contains("timeout", ignoreCase = true))
+
+            // Network/CORS error (502)
+            nextStatusCode = 502
+            nextResponseBody = """{"error":"Tunnel unreachable"}"""
+            val netErr = relayClient.testConnectionWithMode(
+                routerHostPort = "tunnel2.mozitechsvc.com:53760",
+                username = "voucher_hex",
+                password = "pw1",
+                apiMode = BarangayEntity.API_MODE_ROUTEROS_8728
+            )
+            assertTrue(netErr is MikrotikResult.Error)
+            assertTrue((netErr as MikrotikResult.Error).message.contains("Network/CORS error", ignoreCase = true))
+
+            // Error classification for IOExceptions
+            assertTrue(
+                OkHttpMikrotikClient.classifyNetworkError(
+                    java.net.SocketTimeoutException("timed out"),
+                    "tunnel2.mozitechsvc.com:53760",
+                    viaRelay = true
+                ).contains("timeout", ignoreCase = true)
+            )
+            assertTrue(
+                OkHttpMikrotikClient.classifyNetworkError(
+                    java.net.UnknownHostException("no host"),
+                    "tunnel2.mozitechsvc.com:53760",
+                    viaRelay = true
+                ).contains("Network", ignoreCase = true)
+            )
+        } finally {
+            server.stop(0)
+        }
     }
 }

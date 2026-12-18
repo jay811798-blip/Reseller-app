@@ -109,19 +109,27 @@ object EscPosThermalPrinter {
     }
 
     fun hasBluetoothPermissions(context: Context): Boolean {
-        return requiredBluetoothPermissions().all { perm ->
-            ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
-        }
+        return runCatching {
+            requiredBluetoothPermissions().all { perm ->
+                ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+            }
+        }.getOrDefault(false)
     }
 
     fun getBluetoothAdapter(context: Context): BluetoothAdapter? {
-        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-        return manager?.adapter
+        return runCatching {
+            val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            manager?.adapter
+        }.getOrNull()
+    }
+
+    fun isBluetoothSupported(context: Context): Boolean {
+        return getBluetoothAdapter(context) != null
     }
 
     fun isBluetoothAvailableAndEnabled(context: Context): Boolean {
         val adapter = getBluetoothAdapter(context) ?: return false
-        return adapter.isEnabled
+        return runCatching { adapter.isEnabled }.getOrDefault(false)
     }
 
     @SuppressLint("MissingPermission")
@@ -131,10 +139,14 @@ object EscPosThermalPrinter {
         return runCatching {
             adapter.bondedDevices
                 .orEmpty()
-                .map { device ->
+                .mapNotNull { device ->
+                    val addr = runCatching { device.address }.getOrNull()?.takeIf { it.isNotBlank() }
+                        ?: return@mapNotNull null
+                    val name = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() }
+                        ?: "BT Device ($addr)"
                     BluetoothPrinterDevice(
-                        name = device.name?.takeIf { it.isNotBlank() } ?: "BT Device (${device.address})",
-                        address = device.address,
+                        name = name,
+                        address = addr,
                         isPaired = true
                     )
                 }
@@ -149,36 +161,42 @@ object EscPosThermalPrinter {
         onDiscoveryFinished: () -> Unit
     ): () -> Unit {
         val adapter = getBluetoothAdapter(context)
-        if (adapter == null || !adapter.isEnabled || !hasBluetoothPermissions(context)) {
+        val enabled = runCatching { adapter?.isEnabled == true }.getOrDefault(false)
+        if (adapter == null || !enabled || !hasBluetoothPermissions(context)) {
             onDiscoveryFinished()
             return {}
         }
 
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
-                when (intent?.action) {
-                    BluetoothDevice.ACTION_FOUND -> {
-                        val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
-                        } else {
-                            @Suppress("DEPRECATION")
-                            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
-                        }
-                        if (device != null && !device.address.isNullOrBlank()) {
-                            val name = runCatching { device.name }.getOrNull()
-                                ?.takeIf { it.isNotBlank() }
-                                ?: "BT Device (${device.address})"
-                            onDeviceFound(
-                                BluetoothPrinterDevice(
-                                    name = name,
-                                    address = device.address,
-                                    isPaired = runCatching { device.bondState == BluetoothDevice.BOND_BONDED }.getOrDefault(false)
+                runCatching {
+                    when (intent?.action) {
+                        BluetoothDevice.ACTION_FOUND -> {
+                            val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                            } else {
+                                @Suppress("DEPRECATION")
+                                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                            }
+                            val address = runCatching { device?.address }.getOrNull()
+                            if (device != null && !address.isNullOrBlank()) {
+                                val name = runCatching { device.name }.getOrNull()
+                                    ?.takeIf { it.isNotBlank() }
+                                    ?: "BT Device ($address)"
+                                onDeviceFound(
+                                    BluetoothPrinterDevice(
+                                        name = name,
+                                        address = address,
+                                        isPaired = runCatching {
+                                            device.bondState == BluetoothDevice.BOND_BONDED
+                                        }.getOrDefault(false)
+                                    )
                                 )
-                            )
+                            }
                         }
-                    }
-                    BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> {
-                        onDiscoveryFinished()
+                        BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> {
+                            onDiscoveryFinished()
+                        }
                     }
                 }
             }
@@ -188,15 +206,24 @@ object EscPosThermalPrinter {
             addAction(BluetoothDevice.ACTION_FOUND)
             addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
         }
-        ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
 
-        runCatching {
+        var receiverRegistered = false
+        val started = runCatching {
+            ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+            receiverRegistered = true
             if (adapter.isDiscovering) {
                 adapter.cancelDiscovery()
             }
             adapter.startDiscovery()
-        }.onFailure {
+        }.getOrDefault(false)
+
+        if (!started) {
+            if (receiverRegistered) {
+                runCatching { context.unregisterReceiver(receiver) }
+                receiverRegistered = false
+            }
             onDiscoveryFinished()
+            return {}
         }
 
         return {
@@ -205,8 +232,11 @@ object EscPosThermalPrinter {
                     adapter.cancelDiscovery()
                 }
             }
-            runCatching {
-                context.unregisterReceiver(receiver)
+            if (receiverRegistered) {
+                runCatching {
+                    context.unregisterReceiver(receiver)
+                    receiverRegistered = false
+                }
             }
         }
     }
@@ -222,8 +252,12 @@ object EscPosThermalPrinter {
         }
         val adapter = getBluetoothAdapter(context)
             ?: return@withContext Result.failure(IllegalStateException("Bluetooth is not supported on this device."))
-        if (!adapter.isEnabled) {
+        val isEnabled = runCatching { adapter.isEnabled }.getOrDefault(false)
+        if (!isEnabled) {
             return@withContext Result.failure(IllegalStateException("Please turn on Bluetooth first."))
+        }
+        if (bytes.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("No printable voucher data found."))
         }
 
         val device = runCatching { adapter.getRemoteDevice(deviceAddress) }.getOrNull()
@@ -239,7 +273,7 @@ object EscPosThermalPrinter {
         return@withContext try {
             socket = try {
                 device.createRfcommSocketToServiceRecord(SPP_UUID).also { it.connect() }
-            } catch (_: IOException) {
+            } catch (_: Throwable) {
                 // Fallback for affordable 58mm/80mm thermal printers requiring insecure SPP RFCOMM
                 device.createInsecureRfcommSocketToServiceRecord(SPP_UUID).also { it.connect() }
             }
@@ -258,11 +292,11 @@ object EscPosThermalPrinter {
             }
             delay(150L)
             Result.success(Unit)
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             Result.failure(
                 IOException(
-                    "Could not print to Bluetooth printer: ${e.message ?: "Make sure the mini printer is powered on and within range."}",
-                    e
+                    "Could not print to Bluetooth printer: ${t.message ?: "Make sure the mini printer is powered on and within range."}",
+                    t
                 )
             )
         } finally {
@@ -274,7 +308,7 @@ object EscPosThermalPrinter {
         order: VoucherOrderEntity,
         paperWidth: ThermalPaperWidth
     ): List<String> {
-        val entries = order.stubEntries()
+        val entries = runCatching { order.stubEntries() }.getOrDefault(emptyList())
         if (entries.isEmpty()) return emptyList()
 
         val dashLine = "-".repeat(paperWidth.charsPerLine)
@@ -284,7 +318,9 @@ object EscPosThermalPrinter {
 
         val first = entries.first()
         val duration = VoucherOrderEntity.extractDurationLabel(first.promoTitle)
-        val priceText = formatThermalPrice(first.unitPrice)
+            .ifBlank { first.promoTitle.ifBlank { "Hotspot" } }
+        val safePrice = if (first.unitPrice.isFinite() && first.unitPrice >= 0.0) first.unitPrice else 0.0
+        val priceText = formatThermalPrice(safePrice)
 
         return buildList {
             add(headerName)
@@ -306,7 +342,7 @@ object EscPosThermalPrinter {
         paperWidth: ThermalPaperWidth
     ): ByteArray {
         val out = ByteArrayOutputStream()
-        val entries = order.stubEntries()
+        val entries = runCatching { order.stubEntries() }.getOrDefault(emptyList())
         val dashLine = "-".repeat(paperWidth.charsPerLine)
         val headerName = sanitizeAscii(
             order.hotspotHeaderName.ifBlank { AdminSettingsEntity.DEFAULT_HOTSPOT_HEADER }

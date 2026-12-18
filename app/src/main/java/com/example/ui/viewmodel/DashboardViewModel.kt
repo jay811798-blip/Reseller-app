@@ -739,31 +739,6 @@ class DashboardViewModel(
         }
     }
 
-    fun attachSampleReceiptImage(context: Context) {
-        viewModelScope.launch {
-            val result = StorageHelper.createSampleReceiptImage(context)
-            result.fold(
-                onSuccess = { path ->
-                    _uiState.update {
-                        it.copy(
-                            pendingReceiptImagePath = path,
-                            resellerFeedbackMessage = "Sample test receipt attached.",
-                            resellerFeedbackIsError = false
-                        )
-                    }
-                },
-                onFailure = { error ->
-                    _uiState.update {
-                        it.copy(
-                            resellerFeedbackMessage = error.message ?: "Failed to create sample receipt.",
-                            resellerFeedbackIsError = true
-                        )
-                    }
-                }
-            )
-        }
-    }
-
     fun clearPendingReceiptImage() {
         _uiState.update { it.copy(pendingReceiptImagePath = null) }
     }
@@ -847,17 +822,22 @@ class DashboardViewModel(
                             "Saved 4-column PNG grid ($pagesText) to ${exported.locationLabel}."
                         }
                     }
-                    _uiState.update {
-                        it.copy(
-                            isBusy = false,
-                            resellerFeedbackMessage = message,
-                            resellerFeedbackIsError = false
-                        )
-                    }
-                    if (exported.format == StorageHelper.SheetExportFormat.PNG && exported.shareablePngFile != null) {
+                    val openResult = if (exported.format == StorageHelper.SheetExportFormat.PNG && exported.shareablePngFile != null) {
                         StorageHelper.openOrSharePng(context, exported.shareablePngFile)
                     } else {
                         StorageHelper.openOrSharePdf(context, exported.shareablePdfFile)
+                    }
+                    val finalMessage = if (openResult.isFailure) {
+                        "$message No external viewer app installed; open it from your ${exported.locationLabel}."
+                    } else {
+                        message
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            resellerFeedbackMessage = finalMessage,
+                            resellerFeedbackIsError = false
+                        )
                     }
                 },
                 onFailure = { error ->

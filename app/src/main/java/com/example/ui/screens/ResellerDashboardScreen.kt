@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -147,7 +148,6 @@ fun ResellerDashboardScreen(
     accountError: String?,
     accountSuccess: String?,
     onAttachReceiptImage: (android.net.Uri) -> Unit,
-    onAttachSampleReceipt: () -> Unit,
     onClearReceiptImage: () -> Unit,
     onSubmitBatchOrder: (
         items: List<CartItemRequest>,
@@ -297,7 +297,6 @@ fun ResellerDashboardScreen(
                         feedbackMessage = feedbackMessage,
                         feedbackIsError = feedbackIsError,
                         onAttachReceiptImage = onAttachReceiptImage,
-                        onAttachSampleReceipt = onAttachSampleReceipt,
                         onClearReceiptImage = onClearReceiptImage,
                         onSubmitBatchOrder = { items, clearCart ->
                             onSubmitBatchOrder(items) {
@@ -362,7 +361,6 @@ private fun OrderTicketsTab(
     feedbackMessage: String?,
     feedbackIsError: Boolean,
     onAttachReceiptImage: (android.net.Uri) -> Unit,
-    onAttachSampleReceipt: () -> Unit,
     onClearReceiptImage: () -> Unit,
     onSubmitBatchOrder: (items: List<CartItemRequest>, onSubmitted: () -> Unit) -> Unit,
     onCopyNumber: (String) -> Unit,
@@ -1066,24 +1064,6 @@ private fun OrderTicketsTab(
                             )
                         }
 
-                        FilledTonalButton(
-                            onClick = onAttachSampleReceipt,
-                            enabled = !isBusy,
-                            shape = MaterialTheme.shapes.medium,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .minimumInteractiveComponentSize()
-                                .testTag("use_sample_receipt_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.ReceiptLong,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Use Sample Receipt (For Quick Testing)")
-                        }
-
                         if (receiptFile == null) {
                             Surface(
                                 color = PendingOrangeContainer.copy(alpha = 0.55f),
@@ -1323,10 +1303,15 @@ private fun MyTicketsTab(
                 }
             }
         } else {
-            items(orders, key = { it.id }) { order ->
+            itemsIndexed(
+                items = orders,
+                key = { index, order -> if (order.id > 0L) order.id else -(index + 1L) }
+            ) { _, order ->
                 val isApproved = order.status == VoucherOrderEntity.STATUS_APPROVED
                 val isRejected = order.status == VoucherOrderEntity.STATUS_REJECTED
-                val codes = order.codesList()
+                val codes = remember(order.id, order.generatedCodes) {
+                    runCatching { order.codesList() }.getOrDefault(emptyList())
+                }
                 val badgeBg = when {
                     isApproved -> ApprovedGreenContainer
                     isRejected -> ErrorContainerDark
@@ -1503,8 +1488,8 @@ private fun MyTicketsTab(
                             val headerName = order.hotspotHeaderName.ifBlank {
                                 AdminSettingsEntity.DEFAULT_HOTSPOT_HEADER
                             }
-                            val stubEntries = remember(order.batchItemsJson, order.generatedCodes, order.unitPrice) {
-                                order.stubEntries()
+                            val stubEntries = remember(order.id, order.batchItemsJson, order.generatedCodes, order.unitPrice) {
+                                runCatching { order.stubEntries() }.getOrDefault(emptyList())
                             }
                             val commentLabel = order.mikrotikComment.ifBlank { "vc-${order.id}" }
                             var showAllStubs by rememberSaveable(order.id) { mutableStateOf(false) }
@@ -1522,20 +1507,45 @@ private fun MyTicketsTab(
                                     fontWeight = FontWeight.Bold
                                 )
 
-                                Column(
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier.testTag("voucher_stubs_preview_${order.id}")
-                                ) {
-                                    visibleEntries.forEachIndexed { idx, entry ->
-                                        val stubPriceLabel = "PHP ${"%.2f".format(Locale.US, entry.unitPrice)}"
-                                        VoucherStubCard(
-                                            hotspotHeaderName = headerName,
-                                            priceLabel = stubPriceLabel,
-                                            voucherCode = entry.code,
-                                            mikrotikComment = commentLabel,
-                                            indexNumber = idx + 1,
-                                            modifier = Modifier.testTag("voucher_stub_${order.id}_${idx + 1}")
+                                if (visibleEntries.isEmpty()) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = "No voucher codes are available in this batch yet.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(12.dp)
                                         )
+                                    }
+                                } else {
+                                    Column(
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.testTag("voucher_stubs_preview_${order.id}")
+                                    ) {
+                                        visibleEntries.forEachIndexed { idx, entry ->
+                                            val safePrice = if (entry.unitPrice.isFinite() && entry.unitPrice >= 0.0) {
+                                                entry.unitPrice
+                                            } else {
+                                                0.0
+                                            }
+                                            val stubPriceLabel = "PHP ${"%.2f".format(Locale.US, safePrice)}"
+                                            val stubDuration = VoucherOrderEntity
+                                                .extractDurationLabel(entry.promoTitle)
+                                                .ifBlank { entry.promoTitle.ifBlank { order.promoTitle } }
+                                            VoucherStubCard(
+                                                hotspotHeaderName = headerName,
+                                                priceLabel = stubPriceLabel,
+                                                voucherCode = entry.code,
+                                                mikrotikComment = commentLabel,
+                                                indexNumber = idx + 1,
+                                                promoDuration = stubDuration,
+                                                originBarangay = order.originBarangay,
+                                                modifier = Modifier.testTag("voucher_stub_${order.id}_${idx + 1}")
+                                            )
+                                        }
                                     }
                                 }
 
@@ -1543,7 +1553,9 @@ private fun MyTicketsTab(
                                     FilledTonalButton(
                                         onClick = { showAllStubs = !showAllStubs },
                                         shape = MaterialTheme.shapes.small,
-                                        modifier = Modifier.fillMaxWidth()
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .minimumInteractiveComponentSize()
                                     ) {
                                         Text(
                                             if (showAllStubs) {
@@ -1557,7 +1569,7 @@ private fun MyTicketsTab(
 
                                 Button(
                                     onClick = { sheetExportOrder = order },
-                                    enabled = !isBusy,
+                                    enabled = !isBusy && stubEntries.isNotEmpty(),
                                     shape = MaterialTheme.shapes.medium,
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -1577,7 +1589,7 @@ private fun MyTicketsTab(
 
                                 OutlinedButton(
                                     onClick = { thermalPrintOrder = order },
-                                    enabled = !isBusy && !isPrintingThermal,
+                                    enabled = !isBusy && !isPrintingThermal && stubEntries.isNotEmpty(),
                                     shape = MaterialTheme.shapes.medium,
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -1604,9 +1616,12 @@ private fun MyTicketsTab(
 
                                 FilledTonalButton(
                                     onClick = {
-                                        clipboardManager.setText(AnnotatedString(codes.joinToString("\n")))
+                                        runCatching {
+                                            clipboardManager.setText(AnnotatedString(codes.joinToString("\n")))
+                                        }
                                         onCopyAllCodes(order.id)
                                     },
+                                    enabled = codes.isNotEmpty(),
                                     shape = MaterialTheme.shapes.medium,
                                     modifier = Modifier
                                         .fillMaxWidth()

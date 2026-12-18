@@ -73,7 +73,9 @@ fun PrintableSheetExportDialog(
     onExportPng: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val stubCount = order.stubEntries().size
+    val stubCount = remember(order.id, order.batchItemsJson, order.generatedCodes) {
+        runCatching { order.stubEntries().size }.getOrDefault(0)
+    }
     val pages = ((stubCount - 1).coerceAtLeast(0) / 40) + 1
     val headerName = order.hotspotHeaderName.ifBlank { AdminSettingsEntity.DEFAULT_HOTSPOT_HEADER }
     val barangay = order.originBarangay.ifBlank { "Hotspot" }
@@ -128,7 +130,7 @@ fun PrintableSheetExportDialog(
 
                 Button(
                     onClick = onExportPdf,
-                    enabled = !isBusy,
+                    enabled = !isBusy && stubCount > 0,
                     shape = MaterialTheme.shapes.medium,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -146,7 +148,7 @@ fun PrintableSheetExportDialog(
 
                 OutlinedButton(
                     onClick = onExportPng,
-                    enabled = !isBusy,
+                    enabled = !isBusy && stubCount > 0,
                     shape = MaterialTheme.shapes.medium,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -189,8 +191,11 @@ fun BluetoothThermalPrinterDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    val stubCount = order.stubEntries().size
+    val stubCount = remember(order.id, order.batchItemsJson, order.generatedCodes) {
+        runCatching { order.stubEntries().size }.getOrDefault(0)
+    }
     val headerName = order.hotspotHeaderName.ifBlank { AdminSettingsEntity.DEFAULT_HOTSPOT_HEADER }
+    val isBtSupported = remember { EscPosThermalPrinter.isBluetoothSupported(context) }
 
     var hasBtPermission by remember {
         mutableStateOf(EscPosThermalPrinter.hasBluetoothPermissions(context))
@@ -202,11 +207,16 @@ fun BluetoothThermalPrinterDialog(
     var stopDiscoveryCallback by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     fun refreshPairedPrinters() {
-        val paired = EscPosThermalPrinter.getPairedPrinters(context)
-        printers.clear()
-        printers.addAll(paired)
-        if (selectedPrinterAddress == null && paired.isNotEmpty()) {
-            onSelectPrinter(paired.first())
+        runCatching {
+            val paired = EscPosThermalPrinter.getPairedPrinters(context)
+            printers.clear()
+            printers.addAll(paired)
+            if (selectedPrinterAddress == null && paired.isNotEmpty()) {
+                onSelectPrinter(paired.first())
+            }
+        }.onFailure { err ->
+            statusMessage = err.message ?: "Unable to read paired Bluetooth printers."
+            statusIsError = true
         }
     }
 
@@ -218,27 +228,39 @@ fun BluetoothThermalPrinterDialog(
         if (hasBtPermission) {
             refreshPairedPrinters()
             statusMessage = null
+            statusIsError = false
         } else {
             statusMessage = "Bluetooth permission is required to scan and connect mini printers."
             statusIsError = true
         }
     }
 
-    LaunchedEffect(hasBtPermission) {
-        if (hasBtPermission) {
+    LaunchedEffect(hasBtPermission, isBtSupported) {
+        if (!isBtSupported) {
+            statusMessage = "Bluetooth is not supported on this device."
+            statusIsError = true
+        } else if (hasBtPermission) {
             refreshPairedPrinters()
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
-            stopDiscoveryCallback?.invoke()
+            runCatching { stopDiscoveryCallback?.invoke() }
             stopDiscoveryCallback = null
         }
     }
 
-    val previewLines = remember(order.id, order.batchItemsJson, paperWidth) {
-        EscPosThermalPrinter.formatThermalPreviewLines(order, paperWidth)
+    val previewLines = remember(
+        order.id,
+        order.batchItemsJson,
+        order.generatedCodes,
+        order.unitPrice,
+        paperWidth
+    ) {
+        runCatching {
+            EscPosThermalPrinter.formatThermalPreviewLines(order, paperWidth)
+        }.getOrDefault(emptyList())
     }
 
     AlertDialog(
@@ -317,7 +339,20 @@ fun BluetoothThermalPrinterDialog(
                 }
 
                 // Bluetooth permissions & paired/scanned printer list
-                if (!hasBtPermission) {
+                if (!isBtSupported) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Bluetooth hardware is unavailable on this device. Use Download / Save Printable Sheet instead.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                } else if (!hasBtPermission) {
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant,
                         shape = RoundedCornerShape(12.dp),
@@ -333,9 +368,18 @@ fun BluetoothThermalPrinterDialog(
                             )
                             Button(
                                 onClick = {
-                                    btPermissionLauncher.launch(
-                                        EscPosThermalPrinter.requiredBluetoothPermissions()
-                                    )
+                                    val perms = EscPosThermalPrinter.requiredBluetoothPermissions()
+                                    if (perms.isEmpty()) {
+                                        hasBtPermission = true
+                                        refreshPairedPrinters()
+                                    } else {
+                                        runCatching {
+                                            btPermissionLauncher.launch(perms)
+                                        }.onFailure { err ->
+                                            statusMessage = err.message ?: "Unable to request Bluetooth permissions."
+                                            statusIsError = true
+                                        }
+                                    }
                                 },
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -366,27 +410,34 @@ fun BluetoothThermalPrinterDialog(
                                         statusIsError = true
                                         return@OutlinedButton
                                     }
-                                    stopDiscoveryCallback?.invoke()
+                                    runCatching { stopDiscoveryCallback?.invoke() }
                                     isScanning = true
                                     statusMessage = "Scanning for nearby Bluetooth printers..."
                                     statusIsError = false
-                                    stopDiscoveryCallback = EscPosThermalPrinter.startDiscovery(
-                                        context = context,
-                                        onDeviceFound = { found ->
-                                            if (printers.none { it.address == found.address }) {
-                                                printers.add(found)
+                                    stopDiscoveryCallback = runCatching {
+                                        EscPosThermalPrinter.startDiscovery(
+                                            context = context,
+                                            onDeviceFound = { found ->
+                                                if (printers.none { it.address == found.address }) {
+                                                    printers.add(found)
+                                                }
+                                            },
+                                            onDiscoveryFinished = {
+                                                isScanning = false
+                                                if (printers.isEmpty()) {
+                                                    statusMessage = "No printers found. Pair your 58mm/80mm printer in Android Bluetooth Settings first."
+                                                    statusIsError = true
+                                                } else {
+                                                    statusMessage = null
+                                                }
                                             }
-                                        },
-                                        onDiscoveryFinished = {
-                                            isScanning = false
-                                            if (printers.isEmpty()) {
-                                                statusMessage = "No printers found. Pair your 58mm/80mm printer in Android Bluetooth Settings first."
-                                                statusIsError = true
-                                            } else {
-                                                statusMessage = null
-                                            }
-                                        }
-                                    )
+                                        )
+                                    }.getOrElse { err ->
+                                        isScanning = false
+                                        statusMessage = err.message ?: "Bluetooth scan failed."
+                                        statusIsError = true
+                                        null
+                                    }
                                 },
                                 enabled = !isPrinting,
                                 modifier = Modifier
@@ -541,7 +592,7 @@ fun BluetoothThermalPrinterDialog(
                                 statusIsError = err
                             }
                         },
-                        enabled = hasBtPermission && !selectedPrinterAddress.isNullOrBlank() && !isPrinting,
+                        enabled = isBtSupported && hasBtPermission && !selectedPrinterAddress.isNullOrBlank() && !isPrinting,
                         shape = MaterialTheme.shapes.medium,
                         modifier = Modifier
                             .weight(1f)
@@ -561,7 +612,7 @@ fun BluetoothThermalPrinterDialog(
                                 }
                             }
                         },
-                        enabled = hasBtPermission && !selectedPrinterAddress.isNullOrBlank() && !isPrinting,
+                        enabled = isBtSupported && hasBtPermission && !selectedPrinterAddress.isNullOrBlank() && !isPrinting && stubCount > 0,
                         shape = MaterialTheme.shapes.medium,
                         modifier = Modifier
                             .weight(1.4f)
