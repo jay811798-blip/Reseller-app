@@ -357,7 +357,7 @@ class AuthRepository(
 
         return@withContext AuthResult.Error("Unexpected relay response (HTTP not 200)")
 
-    }
+    
 
 
     suspend fun updateResellerInfo(
