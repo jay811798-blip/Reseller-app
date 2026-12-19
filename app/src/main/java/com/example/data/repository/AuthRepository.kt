@@ -348,19 +348,15 @@ class AuthRepository(
                         return@withContext AuthResult.Error(serverMsg)
                     }
                 }
-            } catch (_: Exception) {
-                // Fallback sa local Room DB kapag offline o unreachable ang relay
+            }             } catch (e: Exception) {
+                return@withContext AuthResult.Error("Relay error (${baseUrl}): ${e.javaClass.simpleName}: ${e.message}")
             }
+        } else {
+            return@withContext AuthResult.Error("Relay URL is blank (MIKROTIK_RELAY_BASE_URL is empty)")
         }
 
-        val localReseller = resellerDao.findByMobileNumber(normalizedNumber)
-            ?: return@withContext AuthResult.Error("Invalid mobile number or password.")
+        return@withContext AuthResult.Error("Unexpected relay response (HTTP not 200)")
 
-        if (!PasswordHasher.verify(password, localReseller.passwordHash)) {
-            return@withContext AuthResult.Error("Invalid mobile number or password.")
-        }
-
-        AuthResult.Success(localReseller)
     }
 
 
