@@ -959,6 +959,24 @@ class ExampleRobolectricTest {
         // 2. Missing/revoked receipt file path resolves cleanly to null
         assertEquals(null, StorageHelper.safeExistingFile("/missing/revoked/receipt.jpg"))
 
+        // 2b. Unreadable content:// URI and corrupt image file return Result.failure cleanly
+        val unreadableUriResult = StorageHelper.copyPickedImageToInternalStorage(
+            context = context,
+            sourceUri = android.net.Uri.parse("content://com.example.missing/receipt/999"),
+            subDirName = "receipts",
+            fileNamePrefix = "receipt"
+        )
+        assertTrue(unreadableUriResult.isFailure)
+
+        val missingFile = File(context.cacheDir, "missing_receipt_file.jpg")
+        val missingFileResult = StorageHelper.copyPickedImageToInternalStorage(
+            context = context,
+            sourceUri = android.net.Uri.fromFile(missingFile),
+            subDirName = "receipts",
+            fileNamePrefix = "receipt"
+        )
+        assertTrue(missingFileResult.isFailure)
+
         // 3. Malformed JSON, negative quantity, NaN price, and missing receipt never crash parsing
         val corruptedOrder = VoucherOrderEntity(
             id = 99L,

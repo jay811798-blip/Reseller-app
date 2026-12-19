@@ -10,6 +10,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
+import android.graphics.ImageDecoder
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
@@ -18,12 +19,14 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Log
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import com.example.data.local.entity.AdminSettingsEntity
 import com.example.data.local.entity.VoucherOrderEntity
 import com.example.data.local.entity.VoucherStubEntry
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.text.SimpleDateFormat
@@ -58,6 +61,9 @@ object StorageHelper {
         }.getOrNull()
     }
 
+    private const val TAG = "StorageHelper"
+    private const val MAX_RAW_IMAGE_BYTES = 25L * 1024L * 1024L // 25 MB safety cap
+
     suspend fun copyPickedImageToInternalStorage(
         context: Context,
         sourceUri: Uri,
@@ -66,18 +72,198 @@ object StorageHelper {
     ): Result<String> = withContext(Dispatchers.IO) {
         val targetDir = File(context.filesDir, subDirName).apply { mkdirs() }
         val targetFile = File(targetDir, "${fileNamePrefix}_${System.currentTimeMillis()}.jpg")
-        var sampledBitmap: Bitmap? = null
+        val tempFile = File(context.cacheDir, "tmp_pick_${System.currentTimeMillis()}_${sourceUri.hashCode()}")
+        val mimeType = runCatching { context.contentResolver.getType(sourceUri) }.getOrNull().orEmpty()
+        var decodedBitmap: Bitmap? = null
         var scaledBitmap: Bitmap? = null
-        try {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            context.contentResolver.openInputStream(sourceUri)?.use { input ->
-                BitmapFactory.decodeStream(input, null, bounds)
-            } ?: return@withContext Result.failure(IOException("Unable to read selected image."))
+        var canvasBitmap: Bitmap? = null
 
+        try {
+            // 1. Copy URI stream ONCE into a local temp file so transient content:// URIs never fail on re-open.
+            val copiedBytes = copyUriToTempFileWithFallbacks(context, sourceUri, tempFile)
+
+            // 2. Primary decode: BitmapFactory from the buffered temp file (if copied).
+            if (copiedBytes > 0L && tempFile.exists()) {
+                decodedBitmap = tryDecodeWithBitmapFactory(tempFile)
+            }
+
+            // 3. Fallback A (API 28+): ImageDecoder from buffered temp file (handles HEIC/HEIF/AVIF/WebP + EXIF).
+            if (decodedBitmap == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                copiedBytes > 0L && tempFile.exists()
+            ) {
+                decodedBitmap = tryDecodeWithImageDecoderFile(tempFile)
+            }
+
+            // 4. Fallback B (API 28+): ImageDecoder directly from ContentResolver source URI.
+            if (decodedBitmap == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                decodedBitmap = tryDecodeWithImageDecoderUri(context, sourceUri)
+            }
+
+            // 5. Fallback C: ParcelFileDescriptor + BitmapFactory.decodeFileDescriptor.
+            if (decodedBitmap == null) {
+                decodedBitmap = tryDecodeWithFileDescriptor(context, sourceUri)
+            }
+
+            val sourceBitmap = decodedBitmap
+                ?: throw IOException(
+                    "Unable to read selected image" +
+                        if (mimeType.isNotBlank()) " ($mimeType)." else "."
+                )
+
+            // 6. Scale proportionally within max receipt dimensions to prevent OOM & storage bloat.
+            val widthScale = RECEIPT_MAX_WIDTH_PX.toFloat() / sourceBitmap.width.toFloat()
+            val heightScale = RECEIPT_MAX_HEIGHT_PX.toFloat() / sourceBitmap.height.toFloat()
+            val scale = minOf(1f, minOf(widthScale, heightScale))
+
+            val resizedBitmap = if (scale < 1f) {
+                val targetW = (sourceBitmap.width * scale).toInt().coerceAtLeast(1)
+                val targetH = (sourceBitmap.height * scale).toInt().coerceAtLeast(1)
+                scaledBitmap = Bitmap.createScaledBitmap(sourceBitmap, targetW, targetH, true)
+                scaledBitmap
+            } else {
+                sourceBitmap
+            }
+
+            // 7. Draw onto an opaque white RGB canvas before JPEG export so PNG transparency never turns black.
+            val bitmapToSave = if (resizedBitmap.hasAlpha() || resizedBitmap.config == Bitmap.Config.HARDWARE) {
+                val softwareBitmap = Bitmap.createBitmap(
+                    resizedBitmap.width.coerceAtLeast(1),
+                    resizedBitmap.height.coerceAtLeast(1),
+                    Bitmap.Config.RGB_565
+                )
+                canvasBitmap = softwareBitmap
+                val drawSource = if (resizedBitmap.config == Bitmap.Config.HARDWARE) {
+                    resizedBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                } else {
+                    resizedBitmap
+                }
+                val canvas = Canvas(softwareBitmap)
+                canvas.drawColor(Color.WHITE)
+                canvas.drawBitmap(drawSource, 0f, 0f, null)
+                if (drawSource !== resizedBitmap) {
+                    runCatching { drawSource.recycle() }
+                }
+                softwareBitmap
+            } else {
+                resizedBitmap
+            }
+
+            FileOutputStream(targetFile).use { output ->
+                val ok = bitmapToSave.compress(Bitmap.CompressFormat.JPEG, RECEIPT_JPEG_QUALITY, output)
+                if (!ok) {
+                    throw IOException("Could not compress receipt image.")
+                }
+            }
+            Result.success(targetFile.absolutePath)
+        } catch (t: Throwable) {
+            runCatching { targetFile.delete() }
+            Log.e(
+                TAG,
+                "Failed to read/process image uri=$sourceUri scheme=${sourceUri.scheme} mime=$mimeType: ${t.javaClass.simpleName}: ${t.message}",
+                t
+            )
+            val message = if (t is OutOfMemoryError) {
+                "Selected image was too large. Try a smaller screenshot."
+            } else {
+                t.message ?: "Unable to read selected image."
+            }
+            Result.failure(IOException(message, t))
+        } finally {
+            runCatching { tempFile.delete() }
+            if (canvasBitmap != null && canvasBitmap !== scaledBitmap && canvasBitmap !== decodedBitmap) {
+                runCatching { canvasBitmap.recycle() }
+            }
+            if (scaledBitmap != null && scaledBitmap !== decodedBitmap) {
+                runCatching { scaledBitmap.recycle() }
+            }
+            runCatching { decodedBitmap?.recycle() }
+        }
+    }
+
+    private fun copyUriToTempFileWithFallbacks(
+        context: Context,
+        sourceUri: Uri,
+        tempFile: File
+    ): Long {
+        val resolver = context.contentResolver
+
+        // Attempt 1: ContentResolver.openInputStream
+        runCatching {
+            resolver.openInputStream(sourceUri)?.use { input ->
+                return copyStreamBounded(input, tempFile)
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "openInputStream failed for $sourceUri: ${err.javaClass.simpleName}: ${err.message}")
+        }
+
+        // Attempt 2: ContentResolver.openAssetFileDescriptor
+        runCatching {
+            resolver.openAssetFileDescriptor(sourceUri, "r")?.use { afd ->
+                afd.createInputStream().use { input ->
+                    return copyStreamBounded(input, tempFile)
+                }
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "openAssetFileDescriptor failed for $sourceUri: ${err.javaClass.simpleName}: ${err.message}")
+        }
+
+        // Attempt 3: ContentResolver.openFileDescriptor
+        runCatching {
+            resolver.openFileDescriptor(sourceUri, "r")?.use { pfd ->
+                FileInputStream(pfd.fileDescriptor).use { input ->
+                    return copyStreamBounded(input, tempFile)
+                }
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "openFileDescriptor failed for $sourceUri: ${err.javaClass.simpleName}: ${err.message}")
+        }
+
+        // Attempt 4: Direct file:// fallback
+        if (sourceUri.scheme.equals("file", ignoreCase = true)) {
+            val path = sourceUri.path
+            if (!path.isNullOrBlank()) {
+                runCatching {
+                    val directFile = File(path)
+                    if (directFile.exists() && directFile.canRead()) {
+                        directFile.inputStream().use { input ->
+                            return copyStreamBounded(input, tempFile)
+                        }
+                    }
+                }.onFailure { err ->
+                    Log.w(TAG, "Direct file read failed for $sourceUri: ${err.javaClass.simpleName}: ${err.message}")
+                }
+            }
+        }
+
+        return 0L
+    }
+
+    private fun copyStreamBounded(input: java.io.InputStream, dest: File): Long {
+        var total = 0L
+        val buffer = ByteArray(16 * 1024)
+        FileOutputStream(dest).use { output ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                total += read
+                if (total > MAX_RAW_IMAGE_BYTES) {
+                    throw IOException("Selected image exceeds 25 MB limit.")
+                }
+                output.write(buffer, 0, read)
+            }
+            output.flush()
+        }
+        return total
+    }
+
+    private fun tryDecodeWithBitmapFactory(file: File): Bitmap? {
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
             val rawWidth = bounds.outWidth
             val rawHeight = bounds.outHeight
             if (rawWidth <= 0 || rawHeight <= 0) {
-                return@withContext Result.failure(IOException("Selected file is not a valid image."))
+                return null
             }
 
             var inSampleSize = 1
@@ -91,44 +277,78 @@ object StorageHelper {
                 this.inSampleSize = inSampleSize
                 inPreferredConfig = Bitmap.Config.RGB_565
             }
-            sampledBitmap = context.contentResolver.openInputStream(sourceUri)?.use { input ->
-                BitmapFactory.decodeStream(input, null, decodeOpts)
-            } ?: return@withContext Result.failure(IOException("Unable to decode selected image."))
+            BitmapFactory.decodeFile(file.absolutePath, decodeOpts)
+        }.onFailure { err ->
+            Log.w(TAG, "BitmapFactory decodeFile failed: ${err.javaClass.simpleName}: ${err.message}")
+        }.getOrNull()
+    }
 
-            val widthScale = RECEIPT_MAX_WIDTH_PX.toFloat() / sampledBitmap.width.toFloat()
-            val heightScale = RECEIPT_MAX_HEIGHT_PX.toFloat() / sampledBitmap.height.toFloat()
-            val scale = minOf(1f, minOf(widthScale, heightScale))
+    private fun tryDecodeWithImageDecoderFile(file: File): Bitmap? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        return runCatching {
+            val source = ImageDecoder.createSource(file)
+            decodeWithImageDecoder(source)
+        }.onFailure { err ->
+            Log.w(TAG, "ImageDecoder file fallback failed: ${err.javaClass.simpleName}: ${err.message}")
+        }.getOrNull()
+    }
 
-            val bitmapToSave = if (scale < 1f) {
-                val targetW = (sampledBitmap.width * scale).toInt().coerceAtLeast(1)
-                val targetH = (sampledBitmap.height * scale).toInt().coerceAtLeast(1)
-                scaledBitmap = Bitmap.createScaledBitmap(sampledBitmap, targetW, targetH, true)
-                scaledBitmap
-            } else {
-                sampledBitmap
-            }
+    private fun tryDecodeWithImageDecoderUri(context: Context, uri: Uri): Bitmap? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        return runCatching {
+            val source = ImageDecoder.createSource(context.contentResolver, uri)
+            decodeWithImageDecoder(source)
+        }.onFailure { err ->
+            Log.w(TAG, "ImageDecoder URI fallback failed for $uri: ${err.javaClass.simpleName}: ${err.message}")
+        }.getOrNull()
+    }
 
-            FileOutputStream(targetFile).use { output ->
-                val ok = bitmapToSave.compress(Bitmap.CompressFormat.JPEG, RECEIPT_JPEG_QUALITY, output)
-                if (!ok) {
-                    throw IOException("Could not compress receipt image.")
+    private fun decodeWithImageDecoder(source: ImageDecoder.Source): Bitmap {
+        return ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val w = info.size.width
+            val h = info.size.height
+            if (w > 0 && h > 0) {
+                val widthScale = (RECEIPT_MAX_WIDTH_PX * 2f) / w.toFloat()
+                val heightScale = (RECEIPT_MAX_HEIGHT_PX * 2f) / h.toFloat()
+                val scale = minOf(1f, minOf(widthScale, heightScale))
+                if (scale < 1f) {
+                    decoder.setTargetSize(
+                        (w * scale).toInt().coerceAtLeast(1),
+                        (h * scale).toInt().coerceAtLeast(1)
+                    )
                 }
             }
-            Result.success(targetFile.absolutePath)
-        } catch (t: Throwable) {
-            runCatching { targetFile.delete() }
-            val message = if (t is OutOfMemoryError) {
-                "Selected image was too large. Try a smaller screenshot."
-            } else {
-                t.message ?: "Failed to process selected image."
-            }
-            Result.failure(IOException(message, t))
-        } finally {
-            if (scaledBitmap != null && scaledBitmap !== sampledBitmap) {
-                runCatching { scaledBitmap.recycle() }
-            }
-            runCatching { sampledBitmap?.recycle() }
         }
+    }
+
+    private fun tryDecodeWithFileDescriptor(context: Context, uri: Uri): Bitmap? {
+        return runCatching {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                val fd = pfd.fileDescriptor
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFileDescriptor(fd, null, bounds)
+                val rawWidth = bounds.outWidth
+                val rawHeight = bounds.outHeight
+                if (rawWidth <= 0 || rawHeight <= 0) {
+                    return null
+                }
+                runCatching { android.system.Os.lseek(fd, 0L, android.system.OsConstants.SEEK_SET) }
+                var inSampleSize = 1
+                while ((rawWidth / inSampleSize) > RECEIPT_MAX_WIDTH_PX * 2 ||
+                    (rawHeight / inSampleSize) > RECEIPT_MAX_HEIGHT_PX * 2
+                ) {
+                    inSampleSize *= 2
+                }
+                val decodeOpts = BitmapFactory.Options().apply {
+                    this.inSampleSize = inSampleSize
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                }
+                BitmapFactory.decodeFileDescriptor(fd, null, decodeOpts)
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "decodeFileDescriptor fallback failed for $uri: ${err.javaClass.simpleName}: ${err.message}")
+        }.getOrNull()
     }
 
     data class ExportedFilesResult(
