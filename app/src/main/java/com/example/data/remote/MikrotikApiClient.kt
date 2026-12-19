@@ -72,21 +72,23 @@ interface MikrotikClient {
         voucherCode: String,
         comment: String,
         apiMode: String
-    ): MikrotikResult<Unit> = createHotspotVoucherUser(
-        routerIp = routerHostPort,
-        username = username,
-        password = password,
-        server = server,
-        profile = profile,
-        voucherCode = voucherCode,
-        comment = comment
-    )
+    ): MikrotikResult<Unit> 
+    
         suspend fun resellerLogin(
         mobile: String,
         password: String,
         relayBaseUrl: String = "http://207.148.65.231:3001"
     ): MikrotikResult<RelayResellerProfile>
 
+    suspend fun registerReseller(
+        name: String,
+        mobile: String,
+        password: String,
+        barangay: String,
+        code: String,
+        relayBaseUrl: String = "http://207.148.65.231:3001"
+    ): MikrotikResult<RelayResellerProfile>
+    
     suspend fun syncResellers(
         resellersJsonArray: String,
         relayBaseUrl: String = "http://207.148.65.231:3001"
