@@ -239,20 +239,17 @@ class OkHttpMikrotikClient(
             return@withContext MikrotikResult.Error(targetValidationError)
         }
 
-        val parsedHostPort = if (apiMode == BarangayEntity.API_MODE_ROUTEROS_8728) {
-            parseHostAndPort(routerHostPort, DEFAULT_ROUTEROS_API_PORT)
-        } else {
-            null
-        }
+        val parsedHostPort = parseHostAndPort(routerHostPort, DEFAULT_ROUTEROS_API_PORT)
 
         val payload = JSONObject().apply {
-            put("hostPort", routerHostPort)
             if (parsedHostPort != null) {
                 put("host", parsedHostPort.first)
                 put("port", parsedHostPort.second)
             }
+            put("hostPort", routerHostPort)
             put("apiMode", apiMode)
             put("username", username)
+            put("user", username)
             put("password", password)
         }.toString()
 
@@ -342,23 +339,22 @@ class OkHttpMikrotikClient(
             return@withContext MikrotikResult.Error(targetValidationError)
         }
 
-        val parsedHostPort = if (apiMode == BarangayEntity.API_MODE_ROUTEROS_8728) {
-            parseHostAndPort(routerHostPort, DEFAULT_ROUTEROS_API_PORT)
-        } else {
-            null
-        }
+        val parsedHostPort = parseHostAndPort(routerHostPort, DEFAULT_ROUTEROS_API_PORT)
 
         val payload = JSONObject().apply {
-            put("hostPort", routerHostPort)
             if (parsedHostPort != null) {
                 put("host", parsedHostPort.first)
                 put("port", parsedHostPort.second)
             }
+            put("hostPort", routerHostPort)
             put("apiMode", apiMode)
             put("username", username)
+            put("user", username)
             put("password", password)
             put("server", server.ifBlank { "all" })
             put("profile", profile)
+            put("code", voucherCode)
+            put("voucherPassword", voucherCode)
             put("name", voucherCode)
             put("voucherCode", voucherCode)
             put("comment", comment)
@@ -539,17 +535,45 @@ class OkHttpMikrotikClient(
 
     companion object {
         const val DEFAULT_ROUTEROS_API_PORT = 8728
-        const val RELAY_TEST_PATH = "/api/mikrotik/test"
-        const val RELAY_CREATE_USER_PATH = "/api/mikrotik/hotspot/users"
+        const val RELAY_TEST_PATH = "/test-connection"
+        const val RELAY_CREATE_USER_PATH = "/generate-voucher"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
+        internal fun resolveRelayBaseUrl(
+            primary: String?,
+            viteFallback: String?
+        ): String {
+            val candidates = listOf(primary, viteFallback)
+            for (candidate in candidates) {
+                val cleaned = candidate.orEmpty().trim().trimEnd('/')
+                if (cleaned.isNotEmpty() && !cleaned.startsWith("YOUR_", ignoreCase = true)) {
+                    return cleaned
+                }
+            }
+            return ""
+        }
+
+        private fun readOptionalBuildConfigString(fieldName: String): String {
+            return runCatching {
+                val value = BuildConfig::class.java.getField(fieldName).get(null) as? String
+                value.orEmpty()
+            }.getOrDefault("")
+        }
+
         private fun defaultRelayBaseUrl(): String {
-            val raw = runCatching { BuildConfig.MIKROTIK_RELAY_BASE_URL }.getOrDefault("").trim()
-            return if (raw.startsWith("YOUR_", ignoreCase = true)) "" else raw
+            val primary = runCatching { BuildConfig.MIKROTIK_RELAY_BASE_URL }.getOrDefault("")
+                .takeIf { it.isNotBlank() && !it.startsWith("YOUR_", ignoreCase = true) }
+                ?: runCatching { System.getenv("MIKROTIK_RELAY_BASE_URL") }.getOrNull().orEmpty()
+            val viteFallback = readOptionalBuildConfigString("VITE_MIKROTIK_RELAY_BASE_URL")
+                .takeIf { it.isNotBlank() && !it.startsWith("YOUR_", ignoreCase = true) }
+                ?: runCatching { System.getenv("VITE_MIKROTIK_RELAY_BASE_URL") }.getOrNull().orEmpty()
+            return resolveRelayBaseUrl(primary = primary, viteFallback = viteFallback)
         }
 
         private fun defaultRelayApiKey(): String {
             val raw = runCatching { BuildConfig.MIKROTIK_RELAY_API_KEY }.getOrDefault("").trim()
+                .takeIf { it.isNotBlank() && !it.startsWith("YOUR_", ignoreCase = true) }
+                ?: runCatching { System.getenv("MIKROTIK_RELAY_API_KEY") }.getOrNull().orEmpty().trim()
             return if (raw.startsWith("YOUR_", ignoreCase = true)) "" else raw
         }
 

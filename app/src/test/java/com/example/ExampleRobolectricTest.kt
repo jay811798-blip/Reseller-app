@@ -1063,18 +1063,40 @@ class ExampleRobolectricTest {
 
     @Test
     fun `mikrotik client routes 8728 and voucher creation through backend relay and classifies errors`() = runTest {
-        // 1. Without relay configured, 8728 must NOT open direct TCP socket and must return clear relay error
+        // 1. Relay base URL resolver supports MIKROTIK_RELAY_BASE_URL, falls back to VITE_MIKROTIK_RELAY_BASE_URL, and trims trailing slash
+        assertEquals(
+            "https://relay.example.com",
+            OkHttpMikrotikClient.resolveRelayBaseUrl(
+                primary = "https://relay.example.com///",
+                viteFallback = "https://fallback.example.com/"
+            )
+        )
+        assertEquals(
+            "https://fallback.example.com",
+            OkHttpMikrotikClient.resolveRelayBaseUrl(
+                primary = "YOUR_MIKROTIK_RELAY_BASE_URL",
+                viteFallback = "https://fallback.example.com/"
+            )
+        )
+        assertEquals(
+            "",
+            OkHttpMikrotikClient.resolveRelayBaseUrl(primary = "", viteFallback = "   ")
+        )
+
+        // 2. Without relay configured, 8728 must NOT open direct TCP socket and must return clear error mentioning MIKROTIK_RELAY_BASE_URL in Secrets
         val noRelayClient = OkHttpMikrotikClient(relayBaseUrl = "", relayApiKey = "")
         val directBlocked = noRelayClient.testConnectionWithMode(
-            routerHostPort = "tunnel2.mozitechsvc.com:53760",
+            routerHostPort = "10.66.0.3:8728",
             username = "voucher_hex",
             password = "secret",
             apiMode = BarangayEntity.API_MODE_ROUTEROS_8728
         )
         assertTrue(directBlocked is MikrotikResult.Error)
-        assertTrue((directBlocked as MikrotikResult.Error).message.contains("relay", ignoreCase = true))
+        val blockedMsg = (directBlocked as MikrotikResult.Error).message
+        assertTrue(blockedMsg.contains("MIKROTIK_RELAY_BASE_URL", ignoreCase = true))
+        assertTrue(blockedMsg.contains("Secrets", ignoreCase = true))
 
-        // 2. Local test HTTP relay server verifying JSON payload, auth header, success, timeout, auth & network/CORS errors
+        // 3. Local test HTTP relay server verifying /test-connection, /generate-voucher, Node.js payload fields, auth header, and error classification
         val receivedPaths = mutableListOf<String>()
         val receivedAuth = mutableListOf<String?>()
         val receivedBodies = mutableListOf<String>()
@@ -1082,7 +1104,7 @@ class ExampleRobolectricTest {
         var nextResponseBody = """{"ok":true,"boardName":"hEX S","version":"7.16","platform":"MikroTik"}"""
 
         val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
-        server.createContext("/api/mikrotik/") { exchange ->
+        server.createContext("/") { exchange ->
             receivedPaths.add(exchange.requestURI.path)
             receivedAuth.add(exchange.requestHeaders.getFirst("Authorization"))
             receivedBodies.add(exchange.requestBody.bufferedReader(Charsets.UTF_8).readText())
@@ -1094,12 +1116,12 @@ class ExampleRobolectricTest {
         server.start()
 
         try {
-            val baseUrl = "http://127.0.0.1:${server.address.port}"
+            val baseUrl = "http://127.0.0.1:${server.address.port}/"
             val relayClient = OkHttpMikrotikClient(relayBaseUrl = baseUrl, relayApiKey = "test-relay-token")
 
-            // Success Test Connection (8728 routed via HTTP relay)
+            // Success Test Connection (masaga 10.66.0.3:8728 routed via /test-connection)
             val testOk = relayClient.testConnectionWithMode(
-                routerHostPort = "tunnel2.mozitechsvc.com:53760",
+                routerHostPort = "10.66.0.3:8728",
                 username = "voucher_hex",
                 password = "pw1",
                 apiMode = BarangayEntity.API_MODE_ROUTEROS_8728
@@ -1111,14 +1133,16 @@ class ExampleRobolectricTest {
             assertEquals(OkHttpMikrotikClient.RELAY_TEST_PATH, receivedPaths.last())
             assertEquals("Bearer test-relay-token", receivedAuth.last())
             val testPayload = org.json.JSONObject(receivedBodies.last())
-            assertEquals("tunnel2.mozitechsvc.com", testPayload.getString("host"))
-            assertEquals(53760, testPayload.getInt("port"))
+            assertEquals("10.66.0.3", testPayload.getString("host"))
+            assertEquals(8728, testPayload.getInt("port"))
+            assertEquals("voucher_hex", testPayload.getString("username"))
+            assertEquals("voucher_hex", testPayload.getString("user"))
             assertEquals(BarangayEntity.API_MODE_ROUTEROS_8728, testPayload.getString("apiMode"))
 
-            // Success voucher creation via relay
+            // Success voucher creation via /generate-voucher
             nextResponseBody = """{"ok":true}"""
             val createOk = relayClient.createHotspotVoucherUserWithMode(
-                routerHostPort = "tunnel2.mozitechsvc.com:53760",
+                routerHostPort = "10.66.0.3:8728",
                 username = "voucher_hex",
                 password = "pw1",
                 server = "hotspot1",
@@ -1130,15 +1154,21 @@ class ExampleRobolectricTest {
             assertTrue(createOk is MikrotikResult.Success)
             assertEquals(OkHttpMikrotikClient.RELAY_CREATE_USER_PATH, receivedPaths.last())
             val createPayload = org.json.JSONObject(receivedBodies.last())
-            assertEquals("AB12CD", createPayload.getString("voucherCode"))
+            assertEquals("10.66.0.3", createPayload.getString("host"))
+            assertEquals(8728, createPayload.getInt("port"))
+            assertEquals("voucher_hex", createPayload.getString("username"))
+            assertEquals("voucher_hex", createPayload.getString("user"))
+            assertEquals("AB12CD", createPayload.getString("code"))
+            assertEquals("AB12CD", createPayload.getString("voucherPassword"))
             assertEquals("1hr-10php", createPayload.getString("profile"))
             assertEquals("hotspot1", createPayload.getString("server"))
+            assertEquals("vc-10", createPayload.getString("comment"))
 
             // Auth error (401)
             nextStatusCode = 401
             nextResponseBody = """{"error":"Invalid credentials"}"""
             val authErr = relayClient.testConnectionWithMode(
-                routerHostPort = "tunnel2.mozitechsvc.com:53760",
+                routerHostPort = "10.66.0.3:8728",
                 username = "bad",
                 password = "bad",
                 apiMode = BarangayEntity.API_MODE_ROUTEROS_8728
