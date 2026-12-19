@@ -1,5 +1,5 @@
 package com.example
-
+import com.example.BuildConfig
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -20,12 +20,16 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        val database = AppDatabase.getInstance(applicationContext)
-        val authRepository = AuthRepository(database = database)
+              val database = AppDatabase.getInstance(applicationContext)
+        val authRepository = AuthRepository(
+            database = database,
+            relayBaseUrl = BuildConfig.MIKROTIK_RELAY_BASE_URL
+        )
         val voucherRepository = VoucherRepository(database = database)
         val authFactory = AuthViewModelFactory(authRepository)
         val dashboardFactory = DashboardViewModelFactory(voucherRepository)
 
+        
         setContent {
             HotspotVoucherTheme {
                 val authViewModel: AuthViewModel = viewModel(factory = authFactory)
