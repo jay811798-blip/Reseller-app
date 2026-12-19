@@ -1,5 +1,7 @@
 package com.example.data.repository
-
+import java.net.HttpURLConnection
+import java.net.URL
+import org.json.JSONObject
 import android.database.sqlite.SQLiteConstraintException
 import androidx.room.withTransaction
 import com.example.data.local.AppDatabase
@@ -20,8 +22,10 @@ sealed interface AuthResult<out T> {
 }
 
 class AuthRepository(
-    private val database: AppDatabase
-) {
+    private val database: AppDatabase,
+    private val relayBaseUrl: String = ""
+) 
+{
     private val adminDao = database.adminDao()
     private val resellerDao = database.resellerDao()
     private val activationCodeDao = database.activationCodeDao()
@@ -266,22 +270,99 @@ class AuthRepository(
         }
     }
 
-    suspend fun loginReseller(mobileNumber: String, password: String): AuthResult<ResellerEntity> =
-        withContext(Dispatchers.IO) {
-            val normalizedNumber = mobileNumber.trim()
-            if (normalizedNumber.isEmpty() || password.isEmpty()) {
-                return@withContext AuthResult.Error("Please enter both mobile number and password.")
-            }
-
-            val reseller = resellerDao.findByMobileNumber(normalizedNumber)
-                ?: return@withContext AuthResult.Error("Invalid mobile number or password.")
-
-            if (!PasswordHasher.verify(password, reseller.passwordHash)) {
-                return@withContext AuthResult.Error("Invalid mobile number or password.")
-            }
-
-            AuthResult.Success(reseller)
+        suspend fun loginReseller(
+        mobileNumber: String,
+        password: String
+    ): AuthResult<ResellerEntity> = withContext(Dispatchers.IO) {
+        val normalizedNumber = mobileNumber.trim()
+        if (normalizedNumber.isEmpty() || password.isEmpty()) {
+            return@withContext AuthResult.Error("Please enter both mobile number and password.")
         }
+
+        val baseUrl = relayBaseUrl.trim().trimEnd('/')
+        if (baseUrl.isNotEmpty()) {
+            try {
+                val url = URL("$baseUrl/api/auth/reseller-login")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                }
+
+                val payload = JSONObject()
+                    .put("mobile", normalizedNumber)
+                    .put("password", password)
+                    .toString()
+
+                conn.outputStream.use { os ->
+                    os.write(payload.toByteArray(Charsets.UTF_8))
+                }
+
+                val statusCode = conn.responseCode
+                val responseStream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
+                val body = responseStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                conn.disconnect()
+
+                if (statusCode in 200..299 && body.isNotBlank()) {
+                    val json = JSONObject(body)
+                    if (json.optBoolean("ok", false)) {
+                        val resellerJson = json.optJSONObject("reseller")
+                        val fullName = resellerJson?.optString("name")
+                            ?.takeIf { it.isNotBlank() }
+                            ?: resellerJson?.optString("fullName")
+                                ?.takeIf { it.isNotBlank() }
+                            ?: normalizedNumber
+                        val commissionRate = resellerJson?.optDouble("commissionRate", 0.0) ?: 0.0
+                        val originBarangay = resellerJson?.optString("barangay").orEmpty()
+
+                        val existing = resellerDao.findByMobileNumber(normalizedNumber)
+                        val entity = if (existing != null) {
+                            existing.copy(
+                                fullName = fullName,
+                                passwordHash = PasswordHasher.hash(password)
+                            )
+                        } else {
+                            ResellerEntity(
+                                fullName = fullName,
+                                mobileNumber = normalizedNumber,
+                                passwordHash = PasswordHasher.hash(password),
+                                commissionRate = commissionRate,
+                                barangayId = null,
+                                originBarangay = originBarangay,
+                                createdAt = System.currentTimeMillis()
+                            )
+                        }
+
+                        if (existing == null) {
+                            val newId = resellerDao.insertReseller(entity)
+                            return@withContext AuthResult.Success(entity.copy(id = newId))
+                        } else {
+                            return@withContext AuthResult.Success(entity)
+                        }
+                    } else {
+                        val serverMsg = json.optString("error")
+                            .ifBlank { json.optString("message") }
+                            .ifBlank { "Invalid mobile number or password." }
+                        return@withContext AuthResult.Error(serverMsg)
+                    }
+                }
+            } catch (_: Exception) {
+                // Fallback sa local Room DB kapag offline o unreachable ang relay
+            }
+        }
+
+        val localReseller = resellerDao.findByMobileNumber(normalizedNumber)
+            ?: return@withContext AuthResult.Error("Invalid mobile number or password.")
+
+        if (!PasswordHasher.verify(password, localReseller.passwordHash)) {
+            return@withContext AuthResult.Error("Invalid mobile number or password.")
+        }
+
+        AuthResult.Success(localReseller)
+    }
+
 
     suspend fun updateResellerInfo(
         resellerId: Long,
