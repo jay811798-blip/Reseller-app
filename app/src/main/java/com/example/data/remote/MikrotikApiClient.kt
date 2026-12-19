@@ -188,7 +188,57 @@ class OkHttpMikrotikClient(
             MikrotikResult.Error(e.message ?: "Relay login failed.")
         }
     }
+    
+    override suspend fun registerReseller(
+        name: String,
+        mobile: String,
+        password: String,
+        barangay: String,
+        code: String,
+        relayBaseUrl: String
+    ): MikrotikResult<RelayResellerProfile> = withContext(Dispatchers.IO) {
+        try {
+            val base = normalizeRelayBaseUrl(relayBaseUrl) ?: relayBaseUrl.trim().trimEnd('/')
+            val bodyJson = JSONObject()
+                .put("name", name.trim())
+                .put("mobile", mobile.trim())
+                .put("password", password)
+                .put("barangay", barangay.trim())
+                .put("code", code.trim())
 
+            val reqBuilder = Request.Builder()
+                .url("$base/api/auth/register")
+                .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
+            if (relayApiKey.isNotBlank()) {
+                reqBuilder.header("x-api-key", relayApiKey)
+            }
+
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val json = if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
+                if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                    return@withContext MikrotikResult.Error(
+                        json.optString("error").ifBlank { "Registration failed (${resp.code})." }
+                    )
+                }
+                val r = json.optJSONObject("reseller")
+                    ?: return@withContext MikrotikResult.Error("Missing reseller profile.")
+                MikrotikResult.Success(
+                    RelayResellerProfile(
+                        id = r.optString("id"),
+                        name = r.optString("name"),
+                        mobile = r.optString("mobile"),
+                        barangay = r.optString("barangay", barangay.trim().ifBlank { "masaga" }),
+                        active = r.optBoolean("active", true)
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            MikrotikResult.Error(e.message ?: "Relay registration failed.")
+        }
+    }
+
+    
     override suspend fun syncResellers(
         resellersJsonArray: String,
         relayBaseUrl: String
