@@ -122,6 +122,112 @@ class OkHttpMikrotikClient(
         comment = comment,
         apiMode = BarangayEntity.API_MODE_REST
     )
+    override suspend fun resellerLogin(
+        mobile: String,
+        password: String,
+        relayBaseUrl: String
+    ): MikrotikResult<RelayResellerProfile> = withContext(Dispatchers.IO) {
+        try {
+            val base = (normalizeRelayBaseUrl(relayBaseUrl) ?: relayBaseUrl.trim().trimEnd('/'))
+            val bodyJson = JSONObject()
+                .put("mobile", mobile.trim())
+                .put("password", password)
+            val reqBuilder = Request.Builder()
+                .url("$base/api/auth/reseller-login")
+                .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
+            if (relayApiKey.isNotBlank()) {
+                reqBuilder.header("x-api-key", relayApiKey)
+            }
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val json = if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
+                if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                    return@withContext MikrotikResult.Error(
+                        json.optString("error").ifBlank { "Invalid mobile number or password." }
+                    )
+                }
+                val r = json.optJSONObject("reseller")
+                    ?: return@withContext MikrotikResult.Error("Missing reseller profile.")
+                MikrotikResult.Success(
+                    RelayResellerProfile(
+                        id = r.optString("id"),
+                        name = r.optString("name"),
+                        mobile = r.optString("mobile"),
+                        barangay = r.optString("barangay", "masaga"),
+                        active = r.optBoolean("active", true)
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            MikrotikResult.Error(e.message ?: "Relay login failed.")
+        }
+    }
+
+    override suspend fun syncResellers(
+        resellersJsonArray: String,
+        relayBaseUrl: String
+    ): MikrotikResult<Int> = withContext(Dispatchers.IO) {
+        try {
+            val base = (normalizeRelayBaseUrl(relayBaseUrl) ?: relayBaseUrl.trim().trimEnd('/'))
+            val payload = "{\"resellers\":$resellersJsonArray}"
+            val reqBuilder = Request.Builder()
+                .url("$base/api/resellers/sync")
+                .post(payload.toRequestBody("application/json".toMediaType()))
+            if (relayApiKey.isNotBlank()) {
+                reqBuilder.header("x-api-key", relayApiKey)
+            }
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val json = if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
+                if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                    return@withContext MikrotikResult.Error(
+                        json.optString("error").ifBlank { "Sync failed (${resp.code})." }
+                    )
+                }
+                MikrotikResult.Success(json.optInt("count", 0))
+            }
+        } catch (e: Exception) {
+            MikrotikResult.Error(e.message ?: "Relay sync failed.")
+        }
+    }
+
+    override suspend fun fetchResellers(
+        relayBaseUrl: String
+    ): MikrotikResult<List<RelayResellerProfile>> = withContext(Dispatchers.IO) {
+        try {
+            val base = (normalizeRelayBaseUrl(relayBaseUrl) ?: relayBaseUrl.trim().trimEnd('/'))
+            val reqBuilder = Request.Builder().url("$base/api/resellers").get()
+            if (relayApiKey.isNotBlank()) {
+                reqBuilder.header("x-api-key", relayApiKey)
+            }
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val json = if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
+                if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                    return@withContext MikrotikResult.Error("Failed to load resellers (${resp.code}).")
+                }
+                val arr = json.optJSONArray("resellers")
+                val list = mutableListOf<RelayResellerProfile>()
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val r = arr.optJSONObject(i) ?: continue
+                        list.add(
+                            RelayResellerProfile(
+                                id = r.optString("id"),
+                                name = r.optString("name"),
+                                mobile = r.optString("mobile"),
+                                barangay = r.optString("barangay", "masaga"),
+                                active = r.optBoolean("active", true)
+                            )
+                        )
+                    }
+                }
+                MikrotikResult.Success(list)
+            }
+        } catch (e: Exception) {
+            MikrotikResult.Error(e.message ?: "Failed to fetch resellers.")
+        }
+    }
 
     override suspend fun testConnectionWithMode(
         routerHostPort: String,
