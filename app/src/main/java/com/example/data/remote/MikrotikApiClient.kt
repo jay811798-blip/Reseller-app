@@ -30,6 +30,15 @@ data class MikrotikSystemInfo(
     val platform: String
 )
 
+data class RelayResellerProfile(
+    val id: String,
+    val name: String,
+    val mobile: String,
+    val barangay: String,
+    val active: Boolean
+)
+
+
 interface MikrotikClient {
     suspend fun testConnection(
         routerIp: String,
@@ -72,6 +81,21 @@ interface MikrotikClient {
         voucherCode = voucherCode,
         comment = comment
     )
+        suspend fun resellerLogin(
+        mobile: String,
+        password: String,
+        relayBaseUrl: String = "http://207.148.65.231:3001"
+    ): MikrotikResult<RelayResellerProfile>
+
+    suspend fun syncResellers(
+        resellersJsonArray: String,
+        relayBaseUrl: String = "http://207.148.65.231:3001"
+    ): MikrotikResult<Int>
+
+    suspend fun fetchResellers(
+        relayBaseUrl: String = "http://207.148.65.231:3001"
+    ): MikrotikResult<List<RelayResellerProfile>>
+
 }
 
 /**
