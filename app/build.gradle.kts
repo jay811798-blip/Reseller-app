@@ -11,14 +11,25 @@ android {
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "com.aistudio.wifivoucher.kxmpzq"
-    minSdk = 24
-    targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+        applicationId = "com.aistudio.wifivoucher.kxmpzq"
+        minSdk = 24
+        targetSdk = 36
+        versionCode = 1
+        versionName = "1.0"
 
-    testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-  }
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        val relayUrl = System.getenv("MIKROTIK_RELAY_BASE_URL")
+            ?: System.getenv("VITE_MIKROTIK_RELAY_BASE_URL")
+            ?: ""
+        buildConfigField("String", "MIKROTIK_RELAY_BASE_URL", ""$relayUrl"")
+        buildConfigField("String", "VITE_MIKROTIK_RELAY_BASE_URL", ""$relayUrl"")
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+  
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
   // and updating Android apps in AI Studio.
@@ -57,10 +68,7 @@ android {
     sourceCompatibility = JavaVersion.VERSION_11
     targetCompatibility = JavaVersion.VERSION_11
   }
-  buildFeatures {
-    compose = true
-    buildConfig = true
-  }
+  
   testOptions { unitTests { isIncludeAndroidResources = true } }
   dependenciesInfo {
     includeInApk = false
