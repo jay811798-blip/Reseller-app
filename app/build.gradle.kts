@@ -19,13 +19,15 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-                val relayUrl = System.getenv("MIKROTIK_RELAY_BASE_URL")
-            ?: System.getenv("VITE_MIKROTIK_RELAY_BASE_URL")
-            ?: ""
-        buildConfigField("String", "MIKROTIK_RELAY_BASE_URL", "\"$relayUrl\"")
-        buildConfigField("String", "VITE_MIKROTIK_RELAY_BASE_URL", "\"$relayUrl\"")
+             val relayUrl = System.getenv("MIKROTIK_RELAY_BASE_URL")
+                    ?.takeIf { it.isNotBlank() }
+                    ?: System.getenv("VITE_MIKROTIK_RELAY_BASE_URL")
+                        ?.takeIf { it.isNotBlank() }
+                    ?: "http://207.148.65.231:3001"
+                buildConfigField("String", "MIKROTIK_RELAY_BASE_URL", "\"$relayUrl\"")
+                buildConfigField("String", "VITE_MIKROTIK_RELAY_BASE_URL", "\"$relayUrl\"")
 
-    }
+  }
 
     buildFeatures {
         buildConfig = true
