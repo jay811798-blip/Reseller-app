@@ -24,7 +24,11 @@ jobs:
         run: chmod +x gradlew
 
       - name: Build Debug APK
+        env:
+          MIKROTIK_RELAY_BASE_URL: ${{ secrets.MIKROTIK_RELAY_BASE_URL }}
+          VITE_MIKROTIK_RELAY_BASE_URL: ${{ secrets.VITE_MIKROTIK_RELAY_BASE_URL }}
         run: ./gradlew assembleDebug --stacktrace
+
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
