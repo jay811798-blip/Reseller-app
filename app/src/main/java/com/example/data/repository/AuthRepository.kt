@@ -59,46 +59,157 @@ class AuthRepository(
     }
 
     suspend fun loginAdmin(mobileNumber: String, password: String): AuthResult<AdminEntity> =
-        withContext(Dispatchers.IO) {
-            ensureDefaultAdminSeeded()
-            val normalizedNumber = mobileNumber.trim()
-            if (normalizedNumber.isEmpty() || password.isEmpty()) {
-                return@withContext AuthResult.Error("Please enter both mobile number and password.")
-            }
-
-            val admin = adminDao.getAdmin()
-                ?: return@withContext AuthResult.Error("Admin account is not initialized.")
-
-            if (admin.mobileNumber != normalizedNumber || !PasswordHasher.verify(password, admin.passwordHash)) {
-                return@withContext AuthResult.Error("Invalid admin mobile number or password.")
-            }
-
-            AuthResult.Success(admin)
-        }
-
-    suspend fun updateAdminCredentials(
-        newMobileNumber: String,
-        newPassword: String
-    ): AuthResult<AdminEntity> = withContext(Dispatchers.IO) {
+    withContext(Dispatchers.IO) {
         ensureDefaultAdminSeeded()
-        val normalizedNumber = newMobileNumber.trim()
-        if (!isValidMobileNumber(normalizedNumber)) {
-            return@withContext AuthResult.Error("Enter a valid mobile number (7 to 15 digits, e.g., 09171234567).")
-        }
-        if (newPassword.length < MIN_PASSWORD_LENGTH) {
-            return@withContext AuthResult.Error("Password must be at least $MIN_PASSWORD_LENGTH characters.")
+        val normalizedNumber = mobileNumber.trim()
+        if (normalizedNumber.isEmpty() || password.isEmpty()) {
+            return@withContext AuthResult.Error("Please enter both mobile number and password.")
         }
 
-        val updated = AdminEntity(
-            id = 1,
-            mobileNumber = normalizedNumber,
-            passwordHash = PasswordHasher.hash(newPassword),
-            isDefaultPassword = false,
-            updatedAt = System.currentTimeMillis()
-        )
-        adminDao.updateAdmin(updated)
-        AuthResult.Success(updated)
+        val rawBaseUrl = relayBaseUrl.trim().trimEnd('/')
+        val baseUrl = if (
+            rawBaseUrl.isEmpty() ||
+            rawBaseUrl.contains("YOUR_MIKROTIK_RELAY_BASE_URL", ignoreCase = true)
+        ) {
+            "http://207.148.65.231:3001"
+        } else {
+            rawBaseUrl
+        }
+
+        try {
+            val url = URL("$baseUrl/api/auth/admin-login")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 8000
+                readTimeout = 8000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+
+            val payload = JSONObject()
+                .put("mobile", normalizedNumber)
+                .put("password", password)
+                .toString()
+
+            conn.outputStream.use { os ->
+                os.write(payload.toByteArray(Charsets.UTF_8))
+            }
+
+            val statusCode = conn.responseCode
+            val responseStream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
+            val body = responseStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            conn.disconnect()
+
+            if (statusCode in 200..299 && body.isNotBlank()) {
+                val json = JSONObject(body)
+                if (json.optBoolean("ok", false)) {
+                    val syncedAdmin = AdminEntity(
+                        id = 1,
+                        mobileNumber = normalizedNumber,
+                        passwordHash = PasswordHasher.hash(password),
+                        isDefaultPassword = json.optBoolean("isDefaultPassword", false),
+                        updatedAt = System.currentTimeMillis()
+                    )
+                    adminDao.updateAdmin(syncedAdmin)
+                    return@withContext AuthResult.Success(syncedAdmin)
+                } else {
+                    val serverMsg = json.optString("error")
+                        .ifBlank { json.optString("message") }
+                        .ifBlank { "Invalid admin mobile number or password." }
+                    return@withContext AuthResult.Error(serverMsg)
+                }
+            }
+        } catch (_: Exception) {
+            // Fallback sa local Room kapag offline o hindi pa na-setup ang route sa VPS
+        }
+
+        val admin = adminDao.getAdmin()
+            ?: return@withContext AuthResult.Error("Admin account is not initialized.")
+
+        if (admin.mobileNumber != normalizedNumber || !PasswordHasher.verify(password, admin.passwordHash)) {
+            return@withContext AuthResult.Error("Invalid admin mobile number or password.")
+        }
+
+        AuthResult.Success(admin)
     }
+
+suspend fun updateAdminCredentials(
+    newMobileNumber: String,
+    newPassword: String
+): AuthResult<AdminEntity> = withContext(Dispatchers.IO) {
+    ensureDefaultAdminSeeded()
+    val normalizedNumber = newMobileNumber.trim()
+    if (!isValidMobileNumber(normalizedNumber)) {
+        return@withContext AuthResult.Error("Enter a valid mobile number (7 to 15 digits, e.g., 09171234567).")
+    }
+    if (newPassword.length < MIN_PASSWORD_LENGTH) {
+        return@withContext AuthResult.Error("Password must be at least $MIN_PASSWORD_LENGTH characters.")
+    }
+
+    val rawBaseUrl = relayBaseUrl.trim().trimEnd('/')
+    val baseUrl = if (
+        rawBaseUrl.isEmpty() ||
+        rawBaseUrl.contains("YOUR_MIKROTIK_RELAY_BASE_URL", ignoreCase = true)
+    ) {
+        "http://207.148.65.231:3001"
+    } else {
+        rawBaseUrl
+    }
+
+    val passwordHash = PasswordHasher.hash(newPassword)
+
+    try {
+        val url = URL("$baseUrl/api/admin/update-credentials")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 8000
+            readTimeout = 8000
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+        }
+
+        val payload = JSONObject()
+            .put("mobile", normalizedNumber)
+            .put("password", newPassword)
+            .put("passwordHash", passwordHash)
+            .toString()
+
+        conn.outputStream.use { os ->
+            os.write(payload.toByteArray(Charsets.UTF_8))
+        }
+
+        val statusCode = conn.responseCode
+        val responseStream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
+        val body = responseStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+        conn.disconnect()
+
+        if (statusCode !in 200..299 || body.isBlank()) {
+            return@withContext AuthResult.Error("Relay sync error ($baseUrl): HTTP $statusCode")
+        }
+
+        val json = JSONObject(body)
+        if (!json.optBoolean("ok", false)) {
+            val serverMsg = json.optString("error")
+                .ifBlank { json.optString("message") }
+                .ifBlank { "Failed to update admin credentials online." }
+            return@withContext AuthResult.Error(serverMsg)
+        }
+    } catch (e: Exception) {
+        return@withContext AuthResult.Error("Relay sync error ($baseUrl): ${e.javaClass.simpleName}: ${e.message}")
+    }
+
+    val updated = AdminEntity(
+        id = 1,
+        mobileNumber = normalizedNumber,
+        passwordHash = passwordHash,
+        isDefaultPassword = false,
+        updatedAt = System.currentTimeMillis()
+    )
+    adminDao.updateAdmin(updated)
+    AuthResult.Success(updated)
+}
+
+    
 
     suspend fun generateActivationCodes(
         count: Int = 1,
