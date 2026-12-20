@@ -1186,6 +1186,12 @@ private fun syncBarangayToRelay(
             var codeCursor = 0
             var pushedCount = 0
             for (item in items) {
+                val (resolvedServer, resolvedLimitUptime) = resolveVoucherConfig(
+    profile = item.mikrotikProfile,
+    editedTimeLimit = item.editedTimeLimit,
+    hotspotServer = server
+)
+
                 val itemCodes = allCodesList.subList(codeCursor, (codeCursor + item.quantity).coerceAtMost(allCodesList.size))
                 codeCursor += itemCodes.size
                 for (code in itemCodes) {
@@ -1195,7 +1201,7 @@ private fun syncBarangayToRelay(
                             routerHostPort = targetHost,
                             username = targetUser,
                             password = targetPass,
-                            server = server,
+                            server = resolvedServer,
                             profile = item.mikrotikProfile,
                             voucherCode = code,
                             comment = mikhmonComment,
@@ -1206,7 +1212,7 @@ private fun syncBarangayToRelay(
                             routerIp = targetHost,
                             username = targetUser,
                             password = targetPass,
-                            server = server,
+                            server = resolvedServer,
                             profile = item.mikrotikProfile,
                             voucherCode = code,
                             comment = mikhmonComment
