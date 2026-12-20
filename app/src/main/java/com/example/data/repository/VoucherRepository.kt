@@ -104,7 +104,25 @@ data class CartItemRequest(
     val promoId: Long,
     val quantity: Int
 )
+private fun resolveVoucherConfig(
+    profile: String,
+    editedTimeLimit: String?,
+    hotspotServer: String?
+): Pair<String, String?> {
+    val server = hotspotServer?.trim().takeUnless { it.isNullOrBlank() } ?: "Vendo-Hotspot"
+    val explicitLimit = editedTimeLimit
+        ?.trim()
+        ?.lowercase()
+        ?.takeIf { it.matches(Regex("""\d+[wdhm]""")) }
 
+    val derivedLimit = Regex("""(?i)(\d+\s*[wdhm])""")
+        .find(profile.trim())
+        ?.value
+        ?.replace(" ", "")
+        ?.lowercase()
+
+    return server to (explicitLimit ?: derivedLimit)
+}
 class VoucherRepository(
     private val database: AppDatabase,
     private val mikrotikClient: MikrotikClient = OkHttpMikrotikClient()
