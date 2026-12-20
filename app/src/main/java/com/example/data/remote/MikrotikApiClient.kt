@@ -192,64 +192,69 @@ override suspend fun saveRouterSettings(
         apiMode = BarangayEntity.API_MODE_REST
     )
 
-    override suspend fun createHotspotVoucherUser(
-        routerIp: String,
-        username: String,
-        password: String,
-        server: String,
-        profile: String,
-        voucherCode: String,
-        comment: String
-    ): MikrotikResult<Unit> = createHotspotVoucherUserWithMode(
-        routerHostPort = routerIp,
-        username = username,
-        password = password,
-        server = server,
-        profile = profile,
-        voucherCode = voucherCode,
-        comment = comment,
-        apiMode = BarangayEntity.API_MODE_REST
-    )
-    override suspend fun resellerLogin(
-        mobile: String,
-        password: String,
-        relayBaseUrl: String
-    ): MikrotikResult<RelayResellerProfile> = withContext(Dispatchers.IO) {
-        try {
-            val base = (normalizeRelayBaseUrl(relayBaseUrl) ?: relayBaseUrl.trim().trimEnd('/'))
-            val bodyJson = JSONObject()
-                .put("mobile", mobile.trim())
-                .put("password", password)
-            val reqBuilder = Request.Builder()
-                .url("$base/api/auth/reseller-login")
-                .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
-            if (relayApiKey.isNotBlank()) {
-                reqBuilder.header("x-api-key", relayApiKey)
-            }
-            client.newCall(reqBuilder.build()).execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
-                val json = if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
-                if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
-                    return@withContext MikrotikResult.Error(
-                        json.optString("error").ifBlank { "Invalid mobile number or password." }
-                    )
-                }
-                val r = json.optJSONObject("reseller")
-                    ?: return@withContext MikrotikResult.Error("Missing reseller profile.")
-                MikrotikResult.Success(
-                    RelayResellerProfile(
-                        id = r.optString("id"),
-                        name = r.optString("name"),
-                        mobile = r.optString("mobile"),
-                        barangay = r.optString("barangay", "masaga"),
-                        active = r.optBoolean("active", true)
-                    )
-                )
-            }
-        } catch (e: Exception) {
-            MikrotikResult.Error(e.message ?: "Relay login failed.")
+    override suspend fun createHotspotVoucherUserWithMode(
+    routerHostPort: String,
+    username: String,
+    password: String,
+    server: String,
+    profile: String,
+    voucherCode: String,
+    comment: String,
+    apiMode: String,
+    limitUptime: String,
+    validity: String
+): MikrotikResult<Unit> = withContext(Dispatchers.IO) {
+    try {
+        val cleanLimit = limitUptime.trim()
+        val cleanValidity = validity.trim()
+        val base = normalizeRelayBaseUrl(relayBaseUrl)
+            ?: relayBaseUrl.trim().trimEnd('/')
+        if (base.isBlank()) {
+            return@withContext MikrotikResult.Error("Relay base URL is empty.")
         }
+
+        val payload = JSONObject()
+            .put("routerHostPort", routerHostPort.trim())
+            .put("username", username.trim())
+            .put("password", password)
+            .put("server", server.trim())
+            .put("profile", profile.trim())
+            .put("voucherCode", voucherCode.trim())
+            .put("comment", comment.trim())
+            .put("apiMode", apiMode.trim())
+        if (cleanLimit.isNotEmpty()) {
+            payload.put("limitUptime", cleanLimit)
+            payload.put("limit-uptime", cleanLimit)
+        }
+        if (cleanValidity.isNotEmpty()) {
+            payload.put("validity", cleanValidity)
+        }
+
+        val reqBuilder = Request.Builder()
+            .url("$base/api/hotspot/voucher")
+            .post(payload.toString().toRequestBody("application/json".toMediaType()))
+            .header("Content-Type", "application/json")
+
+        if (relayApiKey.isNotBlank()) {
+            reqBuilder.header("x-api-key", relayApiKey.trim())
+        }
+
+        client.newCall(reqBuilder.build()).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
+            if (!resp.isSuccessful || (json.has("ok") && !json.optBoolean("ok", true))) {
+                val msg = json.optString("error")
+                    .ifBlank { json.optString("message") }
+                    .ifBlank { "Voucher create failed (HTTP ${resp.code})." }
+                return@withContext MikrotikResult.Error(msg)
+            }
+            MikrotikResult.Success(Unit)
+        }
+    } catch (e: Exception) {
+        MikrotikResult.Error(e.message ?: "Failed to create hotspot voucher user.")
     }
+}
+
     
     override suspend fun registerReseller(
         name: String,
