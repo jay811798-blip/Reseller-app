@@ -104,7 +104,7 @@ interface MikrotikClient {
     ): MikrotikResult<List<RelayResellerProfile>>
 
 
-
+} 
 /**
  * Routes MikroTik Test Connection and hotspot voucher creation through the configured
  * backend/API relay (`MIKROTIK_RELAY_BASE_URL` via Secrets/BuildConfig) so RouterOS
@@ -383,7 +383,7 @@ class OkHttpMikrotikClient(
 
         val normalizedRelay = normalizeRelayBaseUrl(relayBaseUrl)
         if (normalizedRelay != null) {
-                            return createHotspotVoucherUserViaRelay(
+                return createHotspotVoucherUserViaRelay(
                     relayUrl = normalizedRelay,
                     routerHostPort = trimmedHost,
                     username = trimmedUser,
@@ -424,7 +424,7 @@ class OkHttpMikrotikClient(
             )
 
         }
-    }
+        
 
     private suspend fun testConnectionViaRelay(
         relayUrl: String,
@@ -937,4 +937,4 @@ class OkHttpMikrotikClient(
     }
 
         } 
-} 
+
