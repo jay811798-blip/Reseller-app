@@ -1188,9 +1188,10 @@ private fun syncBarangayToRelay(
             for (item in items) {
                 val (resolvedServer, resolvedLimitUptime) = resolveVoucherConfig(
     profile = item.mikrotikProfile,
-    editedTimeLimit = item.editedTimeLimit,
+    editedTimeLimit = null,
     hotspotServer = server
 )
+
 
                 val itemCodes = allCodesList.subList(codeCursor, (codeCursor + item.quantity).coerceAtMost(allCodesList.size))
                 codeCursor += itemCodes.size
