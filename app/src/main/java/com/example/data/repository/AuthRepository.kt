@@ -158,71 +158,143 @@ class AuthRepository(
     }
 
     suspend fun registerReseller(
-        fullName: String,
-        mobileNumber: String,
-        password: String,
-        activationCode: String
-    ): AuthResult<ResellerEntity> = withContext(Dispatchers.IO) {
-        val trimmedName = fullName.trim()
-        val normalizedNumber = mobileNumber.trim()
-        val normalizedCode = activationCode.trim().uppercase()
+    fullName: String,
+    mobileNumber: String,
+    password: String,
+    activationCode: String
+): AuthResult<ResellerEntity> = withContext(Dispatchers.IO) {
+    val trimmedName = fullName.trim()
+    val normalizedNumber = mobileNumber.trim()
+    val normalizedCode = activationCode.trim().uppercase()
 
-        if (trimmedName.length < 2) {
-            return@withContext AuthResult.Error("Please enter your full name.")
-        }
-        if (!isValidMobileNumber(normalizedNumber)) {
-            return@withContext AuthResult.Error("Enter a valid mobile number (7 to 15 digits, e.g., 09171234567).")
-        }
-        if (password.length < MIN_PASSWORD_LENGTH) {
-            return@withContext AuthResult.Error("Password must be at least $MIN_PASSWORD_LENGTH characters.")
-        }
-        if (normalizedCode.isEmpty()) {
-            return@withContext AuthResult.Error(INVALID_ACTIVATION_CODE_MESSAGE)
-        }
-
-        return@withContext try {
-            database.withTransaction {
-                val codeEntity = activationCodeDao.findByCode(normalizedCode)
-                if (codeEntity == null || codeEntity.isUsed) {
-                    return@withTransaction AuthResult.Error(INVALID_ACTIVATION_CODE_MESSAGE)
-                }
-
-                val existing = resellerDao.findByMobileNumber(normalizedNumber)
-                if (existing != null) {
-                    return@withTransaction AuthResult.Error("This mobile number is already registered.")
-                }
-
-                val now = System.currentTimeMillis()
-                val reseller = ResellerEntity(
-                    fullName = trimmedName,
-                    mobileNumber = normalizedNumber,
-                    passwordHash = PasswordHasher.hash(password),
-                    commissionRate = codeEntity.presetCommissionRate,
-                    barangayId = codeEntity.barangayId,
-                    originBarangay = codeEntity.originBarangay,
-                    createdAt = now
-                )
-                val insertedId = resellerDao.insertReseller(reseller)
-
-                val markedCount = activationCodeDao.markAsUsedIfUnused(
-                    codeId = codeEntity.id,
-                    resellerId = insertedId,
-                    resellerName = trimmedName,
-                    mobileNumber = normalizedNumber,
-                    usedAt = now
-                )
-                if (markedCount != 1) {
-                    throw IllegalStateException("Activation code redemption conflict")
-                }
-
-                AuthResult.Success(reseller.copy(id = insertedId))
-            }
-        } catch (_: SQLiteConstraintException) {
-            AuthResult.Error("This mobile number is already registered.")
-        } catch (_: IllegalStateException) {
-            AuthResult.Error(INVALID_ACTIVATION_CODE_MESSAGE)
-        }
+    if (trimmedName.length < 2) {
+        return@withContext AuthResult.Error("Please enter your full name.")
     }
+    if (!isValidMobileNumber(normalizedNumber)) {
+        return@withContext AuthResult.Error("Enter a valid mobile number (7 to 15 digits, e.g., 09171234567).")
+    }
+    if (password.length < MIN_PASSWORD_LENGTH) {
+        return@withContext AuthResult.Error("Password must be at least $MIN_PASSWORD_LENGTH characters.")
+    }
+    if (normalizedCode.isEmpty()) {
+        return@withContext AuthResult.Error(INVALID_ACTIVATION_CODE_MESSAGE)
+    }
+
+    val codeEntity = activationCodeDao.findByCode(normalizedCode)
+    if (codeEntity == null || codeEntity.isUsed) {
+        return@withContext AuthResult.Error(INVALID_ACTIVATION_CODE_MESSAGE)
+    }
+
+    val existing = resellerDao.findByMobileNumber(normalizedNumber)
+    if (existing != null) {
+        return@withContext AuthResult.Error("This mobile number is already registered.")
+    }
+
+    val rawBaseUrl = relayBaseUrl.trim().trimEnd('/')
+    val baseUrl = if (
+        rawBaseUrl.isEmpty() ||
+        rawBaseUrl.contains("YOUR_MIKROTIK_RELAY_BASE_URL", ignoreCase = true)
+    ) {
+        "http://207.148.65.231:3001"
+    } else {
+        rawBaseUrl
+    }
+
+    val passwordHash = PasswordHasher.hash(password)
+    val now = System.currentTimeMillis()
+    val commissionRate = codeEntity.presetCommissionRate
+    val barangayId = codeEntity.barangayId
+    val originBarangay = codeEntity.originBarangay
+
+    try {
+        val url = URL("$baseUrl/api/resellers/sync")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 8000
+            readTimeout = 8000
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+        }
+
+        val payload = JSONObject()
+            .put("fullName", trimmedName)
+            .put("mobile", normalizedNumber)
+            .put("password", password)
+            .put("passwordHash", passwordHash)
+            .put("activationCode", normalizedCode)
+            .put("commissionRate", commissionRate)
+            .put("barangayId", barangayId ?: JSONObject.NULL)
+            .put("barangay", originBarangay)
+            .toString()
+
+        conn.outputStream.use { os ->
+            os.write(payload.toByteArray(Charsets.UTF_8))
+        }
+
+        val statusCode = conn.responseCode
+        val responseStream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
+        val body = responseStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+        conn.disconnect()
+
+        if (statusCode !in 200..299 || body.isBlank()) {
+            return@withContext AuthResult.Error("Relay sync error ($baseUrl): HTTP $statusCode")
+        }
+
+        val json = JSONObject(body)
+        if (!json.optBoolean("ok", false)) {
+            val serverMsg = json.optString("error")
+                .ifBlank { json.optString("message") }
+                .ifBlank { "Failed to sync reseller account online." }
+            return@withContext AuthResult.Error(serverMsg)
+        }
+    } catch (e: Exception) {
+        return@withContext AuthResult.Error("Relay sync error ($baseUrl): ${e.javaClass.simpleName}: ${e.message}")
+    }
+
+    return@withContext try {
+        database.withTransaction {
+            val freshCode = activationCodeDao.findByCode(normalizedCode)
+            if (freshCode == null || freshCode.isUsed) {
+                return@withTransaction AuthResult.Error(INVALID_ACTIVATION_CODE_MESSAGE)
+            }
+
+            val freshExisting = resellerDao.findByMobileNumber(normalizedNumber)
+            if (freshExisting != null) {
+                return@withTransaction AuthResult.Error("This mobile number is already registered.")
+            }
+
+            val reseller = ResellerEntity(
+                fullName = trimmedName,
+                mobileNumber = normalizedNumber,
+                passwordHash = passwordHash,
+                commissionRate = commissionRate,
+                barangayId = barangayId,
+                originBarangay = originBarangay,
+                createdAt = now
+            )
+            val insertedId = resellerDao.insertReseller(reseller)
+
+            val markedCount = activationCodeDao.markAsUsedIfUnused(
+                codeId = freshCode.id,
+                resellerId = insertedId,
+                resellerName = trimmedName,
+                mobileNumber = normalizedNumber,
+                usedAt = now
+            )
+            if (markedCount != 1) {
+                throw IllegalStateException("Activation code redemption conflict")
+            }
+
+            AuthResult.Success(reseller.copy(id = insertedId))
+        }
+    } catch (_: SQLiteConstraintException) {
+        AuthResult.Error("This mobile number is already registered.")
+    } catch (_: IllegalStateException) {
+        AuthResult.Error(INVALID_ACTIVATION_CODE_MESSAGE)
+    }
+}
+
+    
 
     suspend fun createResellerForBarangay(
         fullName: String,
