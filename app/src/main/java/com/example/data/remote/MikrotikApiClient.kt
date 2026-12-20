@@ -45,6 +45,16 @@ interface MikrotikClient {
         username: String,
         password: String
     ): MikrotikResult<MikrotikSystemInfo>
+    
+suspend fun saveRouterSettings(
+    barangay: String,
+    routerHostPort: String,
+    username: String,
+    password: String,
+    apiMode: String,
+    relayBaseUrl: String = "http://207.148.65.231:3001",
+    relayApiKey: String = ""
+): MikrotikResult<Unit>
 
     suspend fun createHotspotVoucherUser(
         routerIp: String,
@@ -118,6 +128,54 @@ class OkHttpMikrotikClient(
     private val relayBaseUrl: String = defaultRelayBaseUrl(),
     private val relayApiKey: String = defaultRelayApiKey()
 ) : MikrotikClient {
+    
+override suspend fun saveRouterSettings(
+    barangay: String,
+    routerHostPort: String,
+    username: String,
+    password: String,
+    apiMode: String,
+    relayBaseUrl: String,
+    relayApiKey: String
+): MikrotikResult<Unit> = withContext(Dispatchers.IO) {
+    try {
+        val base = normalizeRelayBaseUrl(relayBaseUrl)
+            ?: relayBaseUrl.trim().trimEnd('/')
+        if (base.isBlank()) {
+            return@withContext MikrotikResult.Error("Relay base URL is empty.")
+        }
+
+        val payload = JSONObject()
+            .put("barangay", barangay.trim().lowercase())
+            .put("routerHostPort", routerHostPort.trim())
+            .put("username", username.trim())
+            .put("password", password)
+            .put("apiMode", apiMode.trim())
+
+        val reqBuilder = Request.Builder()
+            .url("$base/api/router/settings")
+            .post(payload.toString().toRequestBody("application/json".toMediaType()))
+            .header("Content-Type", "application/json")
+
+        if (relayApiKey.isNotBlank()) {
+            reqBuilder.header("x-api-key", relayApiKey.trim())
+        }
+
+        client.newCall(reqBuilder.build()).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
+            if (!resp.isSuccessful || !json.optBoolean("ok", resp.isSuccessful)) {
+                val msg = json.optString("error")
+                    .ifBlank { json.optString("message") }
+                    .ifBlank { "Relay push failed (HTTP ${resp.code})." }
+                return@withContext MikrotikResult.Error(msg)
+            }
+            MikrotikResult.Success(Unit)
+        }
+    } catch (e: Exception) {
+        MikrotikResult.Error(e.message ?: "Relay router settings push failed.")
+    }
+}
 
     override suspend fun testConnection(
         routerIp: String,
