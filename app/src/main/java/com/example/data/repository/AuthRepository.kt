@@ -269,93 +269,104 @@ class AuthRepository(
             AuthResult.Error("This mobile number is already registered.")
         }
     }
+suspend fun loginReseller(
+    mobileNumber: String,
+    password: String
+): AuthResult<ResellerEntity> = withContext(Dispatchers.IO) {
+    val normalizedNumber = mobileNumber.trim()
+    if (normalizedNumber.isEmpty() || password.isEmpty()) {
+        return@withContext AuthResult.Error("Please enter both mobile number and password.")
+    }
 
-        suspend fun loginReseller(
-        mobileNumber: String,
-        password: String
-    ): AuthResult<ResellerEntity> = withContext(Dispatchers.IO) {
-        val normalizedNumber = mobileNumber.trim()
-        if (normalizedNumber.isEmpty() || password.isEmpty()) {
-            return@withContext AuthResult.Error("Please enter both mobile number and password.")
+    val rawBaseUrl = relayBaseUrl.trim().trimEnd('/')
+    val baseUrl = if (
+        rawBaseUrl.isEmpty() ||
+        rawBaseUrl.contains("YOUR_MIKROTIK_RELAY_BASE_URL", ignoreCase = true)
+    ) {
+        "http://207.148.65.231:3001"
+    } else {
+        rawBaseUrl
+    }
+
+    if (baseUrl.isEmpty()) {
+        return@withContext AuthResult.Error("Relay URL is not configured.")
+    }
+
+    try {
+        val url = URL("$baseUrl/api/auth/reseller-login")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 8000
+            readTimeout = 8000
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
         }
 
-        val baseUrl = relayBaseUrl.trim().trimEnd('/')
-        if (baseUrl.isNotEmpty()) {
-            try {
-                val url = URL("$baseUrl/api/auth/reseller-login")
-                val conn = (url.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 8000
-                    readTimeout = 8000
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json")
-                }
+        val payload = JSONObject()
+            .put("mobile", normalizedNumber)
+            .put("password", password)
+            .toString()
 
-                val payload = JSONObject()
-                    .put("mobile", normalizedNumber)
-                    .put("password", password)
-                    .toString()
+        conn.outputStream.use { os ->
+            os.write(payload.toByteArray(Charsets.UTF_8))
+        }
 
-                conn.outputStream.use { os ->
-                    os.write(payload.toByteArray(Charsets.UTF_8))
-                }
+        val statusCode = conn.responseCode
+        val responseStream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
+        val body = responseStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+        conn.disconnect()
 
-                val statusCode = conn.responseCode
-                val responseStream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
-                val body = responseStream?.bufferedReader()?.use { it.readText() }.orEmpty()
-                conn.disconnect()
+        if (statusCode !in 200..299 || body.isBlank()) {
+            return@withContext AuthResult.Error("Relay error ($baseUrl): HTTP $statusCode")
+        }
 
-                if (statusCode in 200..299 && body.isNotBlank()) {
-                    val json = JSONObject(body)
-                    if (json.optBoolean("ok", false)) {
-                        val resellerJson = json.optJSONObject("reseller")
-                        val fullName = resellerJson?.optString("name")
-                            ?.takeIf { it.isNotBlank() }
-                            ?: resellerJson?.optString("fullName")
-                                ?.takeIf { it.isNotBlank() }
-                            ?: normalizedNumber
-                        val commissionRate = resellerJson?.optDouble("commissionRate", 0.0) ?: 0.0
-                        val originBarangay = resellerJson?.optString("barangay").orEmpty()
+        val json = JSONObject(body)
+        if (!json.optBoolean("ok", false)) {
+            val serverMsg = json.optString("error")
+                .ifBlank { json.optString("message") }
+                .ifBlank { "Invalid mobile number or password." }
+            return@withContext AuthResult.Error(serverMsg)
+        }
 
-                        val existing = resellerDao.findByMobileNumber(normalizedNumber)
-                        val entity = if (existing != null) {
-                            existing.copy(
-                                fullName = fullName,
-                                passwordHash = PasswordHasher.hash(password)
-                            )
-                        } else {
-                            ResellerEntity(
-                                fullName = fullName,
-                                mobileNumber = normalizedNumber,
-                                passwordHash = PasswordHasher.hash(password),
-                                commissionRate = commissionRate,
-                                barangayId = null,
-                                originBarangay = originBarangay,
-                                createdAt = System.currentTimeMillis()
-                            )
-                        }
+        val resellerJson = json.optJSONObject("reseller")
+        val fullName = resellerJson?.optString("name")
+            ?.takeIf { it.isNotBlank() }
+            ?: resellerJson?.optString("fullName")
+                ?.takeIf { it.isNotBlank() }
+            ?: normalizedNumber
 
-                        if (existing == null) {
-                            val newId = resellerDao.insertReseller(entity)
-                            return@withContext AuthResult.Success(entity.copy(id = newId))
-                        } else {
-                            return@withContext AuthResult.Success(entity)
-                        }
-                    } else {
-                        val serverMsg = json.optString("error")
-                            .ifBlank { json.optString("message") }
-                            .ifBlank { "Invalid mobile number or password." }
-                        return@withContext AuthResult.Error(serverMsg)
-                    }
-                }
-                        } catch (e: Exception) {
-                return@withContext AuthResult.Error("Relay error (${baseUrl}): ${e.javaClass.simpleName}: ${e.message}")
-            }
+        val commissionRate = resellerJson?.optDouble("commissionRate", 0.0) ?: 0.0
+        val originBarangay = resellerJson?.optString("barangay").orEmpty()
+        val passwordHash = PasswordHasher.hash(password)
+
+        val existing = resellerDao.findByMobileNumber(normalizedNumber)
+        val entity = if (existing != null) {
+            existing.copy(
+                fullName = fullName,
+                passwordHash = passwordHash
+            )
         } else {
-            return@withContext AuthResult.Error("Relay URL is blank (MIKROTIK_RELAY_BASE_URL is empty)")
+            ResellerEntity(
+                fullName = fullName,
+                mobileNumber = normalizedNumber,
+                passwordHash = passwordHash,
+                commissionRate = commissionRate,
+                barangayId = null,
+                originBarangay = originBarangay,
+                createdAt = System.currentTimeMillis()
+            )
         }
 
-        return@withContext AuthResult.Error("Unexpected relay response (HTTP not 200)")
+        if (existing == null) {
+            val newId = resellerDao.insertReseller(entity)
+            AuthResult.Success(entity.copy(id = newId))
+        } else {
+            AuthResult.Success(entity)
+        }
+    } catch (e: Exception) {
+        AuthResult.Error("Relay error ($baseUrl): ${e.javaClass.simpleName}: ${e.message}")
+    }
+}
 
 }
 
