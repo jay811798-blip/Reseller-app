@@ -261,30 +261,34 @@ class VoucherRepository(
                     val remotePass = item.optString("apiPassword", "")
                     val finalPass = if (remotePass.isNotBlank()) remotePass else (local?.apiPassword ?: "")
 
-                    val entity = BarangayEntity(
-                        id = local?.id ?: 0L,
-                        name = name,
-                        remoteHostPort = item.optString("remoteHostPort", local?.remoteHostPort ?: ""),
-                        
-                    apiMode = item.optString("apiMode", local?.apiMode ?: BarangayEntity.API_MODE_ROUTEROS_8728),
-                    apiUsername = item.optString("apiUsername", local?.apiUsername ?: ""),
-                    apiPassword = finalPass,
-                    hotspotServer = item.optString("hotspotServer").ifBlank {
-                        local?.hotspotServer ?: "Vendo-Hotspot"
-                    },
-                    hotspotHeaderName = item.optString("hotspotHeaderName").ifBlank {
-                        local?.hotspotHeaderName ?: "R_WIFI"
-                    },
-                    voucherCodeLength = item.optInt(
-                        "voucherCodeLength",
-                        local?.voucherCodeLength ?: 6
-                    )
-                )
-
-                barangayDao.upsert(entity)
-                restored++
-            }
+                        val entity = BarangayEntity(
+    id = local?.id ?: 0L,
+    name = name,
+    remoteHostPort = item.optString("remoteHostPort", local?.remoteHostPort ?: ""),
+    apiMode = item.optString("apiMode", local?.apiMode ?: BarangayEntity.API_MODE_ROUTEROS_8728),
+    apiUsername = item.optString("apiUsername", local?.apiUsername ?: ""),
+    apiPassword = finalPass,
+    hotspotServer = item.optString("hotspotServer").ifBlank {
+        local?.hotspotServer ?: "Vendo-Hotspot"
+    },
+    hotspotHeaderName = item.optString("hotspotHeaderName").ifBlank {
+        local?.hotspotHeaderName ?: "R_WIFI"
+    },
+    voucherCodeLength = item.optInt(
+        "voucherCodeLength",
+        local?.voucherCodeLength ?: 6
+    ),
+    originLabel = local?.originLabel ?: "relay"
+)
+    if (local != null) {
+    barangayDao.updateBarangay(entity.copy(id = local.id))
+} else {
+    barangayDao.insertBarangay(entity.copy(id = 0L))
+    }
+      restored++
+     } 
             restored
+                
         } catch (_: Exception) {
             existing.size
         } finally {
