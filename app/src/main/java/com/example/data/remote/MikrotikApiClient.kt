@@ -190,6 +190,26 @@ override suspend fun saveRouterSettings(
         apiMode = BarangayEntity.API_MODE_REST
     )
 
+override suspend fun createHotspotVoucherUser(
+    routerIp: String,
+    username: String,
+    password: String,
+    server: String,
+    profile: String,
+    voucherCode: String,
+    comment: String
+): MikrotikResult<Unit> = createHotspotVoucherUserWithMode(
+    routerHostPort = routerIp,
+    username = username,
+    password = password,
+    server = server,
+    profile = profile,
+    voucherCode = voucherCode,
+    comment = comment,
+    apiMode = BarangayEntity.API_MODE_REST,
+    limitUptime = "",
+    validity = ""
+)
 
     override suspend fun createHotspotVoucherUserWithMode(
     routerHostPort: String,
@@ -455,66 +475,7 @@ override suspend fun saveRouterSettings(
         }
     }
 
-    override suspend fun createHotspotVoucherUserWithMode(
-        routerHostPort: String,
-        username: String,
-        password: String,
-        server: String,
-        profile: String,
-        voucherCode: String,
-        comment: String,
-        apiMode: String
-    ): MikrotikResult<Unit> {
-        val trimmedHost = routerHostPort.trim()
-        val trimmedUser = username.trim()
-        if (trimmedHost.isEmpty()) {
-            return MikrotikResult.Error("Enter a valid Remote Host / IP & Port.")
-        }
-        if (trimmedUser.isEmpty()) {
-            return MikrotikResult.Error("RouterOS API username is required.")
-        }
-
-        val normalizedRelay = normalizeRelayBaseUrl(relayBaseUrl)
-        if (normalizedRelay != null) {
-            return createHotspotVoucherUserViaRelay(
-                relayUrl = normalizedRelay,
-                routerHostPort = trimmedHost,
-                username = trimmedUser,
-                password = password,
-                server = server,
-                profile = profile,
-                voucherCode = voucherCode,
-                comment = comment,
-                apiMode = apiMode
-            )
-        }
-
-        if (relayBaseUrl.isNotBlank()) {
-            return MikrotikResult.Error(
-                "Invalid backend relay URL configured in MIKROTIK_RELAY_BASE_URL. Use a valid http:// or https:// endpoint."
-            )
-        }
-
-        return if (apiMode == BarangayEntity.API_MODE_ROUTEROS_8728) {
-            val hostPort = parseHostAndPort(trimmedHost, DEFAULT_ROUTEROS_API_PORT)
-                ?: return MikrotikResult.Error("Invalid Host:Port \"$trimmedHost\".")
-            MikrotikResult.Error(
-                "Backend API relay not configured for RouterOS API (8728) at ${hostPort.first}:${hostPort.second}. " +
-                    "Direct TCP 8728 sockets are disabled. Set MIKROTIK_RELAY_BASE_URL in Secrets to generate tickets via your backend relay."
-            )
-        } else {
-            createHotspotVoucherUserRestDirect(
-                routerIp = trimmedHost,
-                username = trimmedUser,
-                password = password,
-                server = server,
-                profile = profile,
-                voucherCode = voucherCode,
-                comment = comment
-            )
-        }
-    }
-
+    
     private suspend fun testConnectionViaRelay(
         relayUrl: String,
         routerHostPort: String,
