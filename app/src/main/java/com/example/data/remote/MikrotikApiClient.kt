@@ -46,16 +46,14 @@ interface MikrotikClient {
         password: String
     ): MikrotikResult<MikrotikSystemInfo>
 
-        suspend fun createHotspotVoucherUser(
+    suspend fun createHotspotVoucherUser(
         routerIp: String,
         username: String,
         password: String,
         server: String,
         profile: String,
         voucherCode: String,
-        comment: String,
-        limitUptime: String = "",
-        validity: String = ""
+        comment: String
     ): MikrotikResult<Unit>
 
     suspend fun testConnectionWithMode(
@@ -73,11 +71,8 @@ interface MikrotikClient {
         profile: String,
         voucherCode: String,
         comment: String,
-        apiMode: String,
-        limitUptime: String = "",
-        validity: String = ""
-    ): MikrotikResult<Unit>
-
+        apiMode: String
+    ): MikrotikResult<Unit> 
     
         suspend fun resellerLogin(
         mobile: String,
@@ -103,8 +98,8 @@ interface MikrotikClient {
         relayBaseUrl: String = "http://207.148.65.231:3001"
     ): MikrotikResult<List<RelayResellerProfile>>
 
+}
 
-} 
 /**
  * Routes MikroTik Test Connection and hotspot voucher creation through the configured
  * backend/API relay (`MIKROTIK_RELAY_BASE_URL` via Secrets/BuildConfig) so RouterOS
@@ -135,16 +130,14 @@ class OkHttpMikrotikClient(
         apiMode = BarangayEntity.API_MODE_REST
     )
 
-        override suspend fun createHotspotVoucherUser(
+    override suspend fun createHotspotVoucherUser(
         routerIp: String,
         username: String,
         password: String,
         server: String,
         profile: String,
         voucherCode: String,
-        comment: String,
-        limitUptime: String,
-        validity: String
+        comment: String
     ): MikrotikResult<Unit> = createHotspotVoucherUserWithMode(
         routerHostPort = routerIp,
         username = username,
@@ -153,11 +146,8 @@ class OkHttpMikrotikClient(
         profile = profile,
         voucherCode = voucherCode,
         comment = comment,
-        apiMode = BarangayEntity.API_MODE_REST,
-        limitUptime = limitUptime,
-        validity = validity
+        apiMode = BarangayEntity.API_MODE_REST
     )
-
     override suspend fun resellerLogin(
         mobile: String,
         password: String,
@@ -359,7 +349,7 @@ class OkHttpMikrotikClient(
         }
     }
 
-        override suspend fun createHotspotVoucherUserWithMode(
+    override suspend fun createHotspotVoucherUserWithMode(
         routerHostPort: String,
         username: String,
         password: String,
@@ -367,10 +357,7 @@ class OkHttpMikrotikClient(
         profile: String,
         voucherCode: String,
         comment: String,
-        apiMode: String,
-        limitUptime: String = "",
-        validity: String = ""
-
+        apiMode: String
     ): MikrotikResult<Unit> {
         val trimmedHost = routerHostPort.trim()
         val trimmedUser = username.trim()
@@ -383,19 +370,18 @@ class OkHttpMikrotikClient(
 
         val normalizedRelay = normalizeRelayBaseUrl(relayBaseUrl)
         if (normalizedRelay != null) {
-                return createHotspotVoucherUserViaRelay(
-                    relayUrl = normalizedRelay,
-                    routerHostPort = trimmedHost,
-                    username = trimmedUser,
-                    password = password,
-                    server = server,
-                    profile = profile,
-                    voucherCode = voucherCode,
-                    comment = comment,
-                    apiMode = apiMode,
-                    limitUptime = limitUptime,
-                    validity = validity
-                )
+            return createHotspotVoucherUserViaRelay(
+                relayUrl = normalizedRelay,
+                routerHostPort = trimmedHost,
+                username = trimmedUser,
+                password = password,
+                server = server,
+                profile = profile,
+                voucherCode = voucherCode,
+                comment = comment,
+                apiMode = apiMode
+            )
+        }
 
         if (relayBaseUrl.isNotBlank()) {
             return MikrotikResult.Error(
@@ -411,21 +397,18 @@ class OkHttpMikrotikClient(
                     "Direct TCP 8728 sockets are disabled. Set MIKROTIK_RELAY_BASE_URL in Secrets to generate tickets via your backend relay."
             )
         } else {
-                        createHotspotVoucherUserRestDirect(
+            createHotspotVoucherUserRestDirect(
                 routerIp = trimmedHost,
                 username = trimmedUser,
                 password = password,
                 server = server,
                 profile = profile,
                 voucherCode = voucherCode,
-                comment = comment,
-                limitUptime = limitUptime,
-                validity = validity
+                comment = comment
             )
-
         }
-        
-        } 
+    }
+
     private suspend fun testConnectionViaRelay(
         relayUrl: String,
         routerHostPort: String,
@@ -522,7 +505,7 @@ class OkHttpMikrotikClient(
         }
     }
 
-        private suspend fun createHotspotVoucherUserViaRelay(
+    private suspend fun createHotspotVoucherUserViaRelay(
         relayUrl: String,
         routerHostPort: String,
         username: String,
@@ -531,11 +514,8 @@ class OkHttpMikrotikClient(
         profile: String,
         voucherCode: String,
         comment: String,
-        apiMode: String,
-        limitUptime: String = "",
-        validity: String = ""
+        apiMode: String
     ): MikrotikResult<Unit> = withContext(Dispatchers.IO) {
-
         val targetValidationError = validateTargetForMode(routerHostPort, apiMode)
         if (targetValidationError != null) {
             return@withContext MikrotikResult.Error(targetValidationError)
@@ -560,25 +540,8 @@ class OkHttpMikrotikClient(
             put("name", voucherCode)
             put("voucherCode", voucherCode)
             put("comment", comment)
-            
-            val resolvedLimit = limitUptime.trim().ifBlank {
-                    Regex("""-(\d+[wdhms])$""", RegexOption.IGNORE_CASE)
-                        .find(profile.trim())
-                        ?.groupValues
-                        ?.get(1)
-                        ?.lowercase()
-                        .orEmpty()
-                }
-                if (resolvedLimit.isNotEmpty() && resolvedLimit != "0" && resolvedLimit != "00:00:00") {
-                    put("limit-uptime", resolvedLimit)
-                    put("limitUptime", resolvedLimit)
-                }
-                val cleanValidity = validity.trim()
-                if (cleanValidity.isNotEmpty()) {
-                    put("validity", cleanValidity)
-                }
         }.toString()
-                
+
         val request = buildRelayRequest(
             url = "$relayUrl$RELAY_CREATE_USER_PATH",
             jsonPayload = payload
@@ -934,6 +897,4 @@ class OkHttpMikrotikClient(
             }
         }
     }
-
- } 
-
+}
