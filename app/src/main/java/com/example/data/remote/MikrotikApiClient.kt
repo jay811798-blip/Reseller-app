@@ -103,7 +103,7 @@ interface MikrotikClient {
         relayBaseUrl: String = "http://207.148.65.231:3001"
     ): MikrotikResult<List<RelayResellerProfile>>
 
-}
+
 
 /**
  * Routes MikroTik Test Connection and hotspot voucher creation through the configured
@@ -936,4 +936,4 @@ class OkHttpMikrotikClient(
         }
     }
 
-    
+        } 
