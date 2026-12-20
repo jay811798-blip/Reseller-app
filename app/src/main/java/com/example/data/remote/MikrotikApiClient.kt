@@ -425,7 +425,7 @@ class OkHttpMikrotikClient(
 
         }
         
-
+        } 
     private suspend fun testConnectionViaRelay(
         relayUrl: String,
         routerHostPort: String,
@@ -561,23 +561,7 @@ class OkHttpMikrotikClient(
             put("voucherCode", voucherCode)
             put("comment", comment)
             
-            val resolvedLimit = limitUptime.trim().ifBlank {
-                    Regex("""-(\d+[wdhms])$""", RegexOption.IGNORE_CASE)
-                        .find(profile.trim())
-                        ?.groupValues
-                        ?.get(1)
-                        ?.lowercase()
-                        .orEmpty()
-                }
-                if (resolvedLimit.isNotEmpty() && resolvedLimit != "0" && resolvedLimit != "00:00:00") {
-                    put("limit-uptime", resolvedLimit)
-                    put("limitUptime", resolvedLimit)
-                }
-                val cleanValidity = validity.trim()
-                if (cleanValidity.isNotEmpty()) {
-                    put("validity", cleanValidity)
-                }
-
+            
         }.toString()
                 
         val request = buildRelayRequest(
