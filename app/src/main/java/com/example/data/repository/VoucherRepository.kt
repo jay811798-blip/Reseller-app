@@ -600,6 +600,53 @@ class VoucherRepository(
         val statusMessage: String,
         val resellers: List<Triple<String, String, Double>>
     )
+private fun syncBarangayToRelay(
+    barangay: BarangayEntity,
+    promos: List<TicketPromoEntity> = emptyList()
+) {
+    try {
+        val url = URL("http://207.148.65.231:3001/api/config/sync")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            setRequestProperty("Content-Type", "application/json")
+            connectTimeout = 5000
+            readTimeout = 5000
+            doOutput = true
+        }
+
+        val promosArray = JSONArray()
+        promos.forEach { p ->
+            promosArray.put(
+                JSONObject().apply {
+                    put("title", p.title)
+                    put("price", p.price)
+                    put("mikrotikProfile", p.mikrotikProfile)
+                    put("isActive", p.isActive)
+                }
+            )
+        }
+
+        val payload = JSONObject().apply {
+            put("id", barangay.id)
+            put("name", barangay.name)
+            put("remoteHostPort", barangay.remoteHostPort)
+            put("apiMode", barangay.apiMode)
+            put("apiUsername", barangay.apiUsername)
+            put("apiPassword", barangay.apiPassword)
+            put("hotspotServer", barangay.hotspotServer)
+            put("hotspotHeaderName", barangay.hotspotHeaderName)
+            put("voucherCodeLength", barangay.voucherCodeLength)
+            put("voucherCodeCharset", barangay.voucherCodeCharset)
+            put("promos", promosArray)
+        }
+
+        OutputStreamWriter(conn.outputStream).use { it.write(payload.toString()) }
+        conn.responseCode
+        conn.disconnect()
+    } catch (_: Exception) {
+        // Best-effort sync; local Room save still succeeds if offline
+    }
+}
 
     suspend fun addBarangay(
         name: String,
@@ -685,12 +732,17 @@ class VoucherRepository(
                     )
                 }
             }
-            if (promosToInsert.isNotEmpty()) {
-                ticketPromoDao.insertAll(promosToInsert)
-            }
-            entity.copy(id = id)
+                    val savedPromos = if (promosToInsert.isNotEmpty()) {
+            ticketPromoDao.insertAll(promosToInsert)
+            promosToInsert
+        } else {
+            emptyList()
         }
-        AuthResult.Success(created)
+        entity.copy(id = id) to savedPromos
+    }
+    syncBarangayToRelay(created.first, created.second)
+    AuthResult.Success(created.first)
+
     }
 
     suspend fun updateBarangayRouterSettings(
@@ -743,7 +795,8 @@ class VoucherRepository(
             voucherCodeCharset = voucherCodeCharset
         )
         barangayDao.updateBarangay(updated)
-        AuthResult.Success(updated)
+         syncBarangayToRelay(updated, ticketPromoDao.getPromosForBarangay(updated.id))
+       AuthResult.Success(updated)
     }
 
     suspend fun testBarangayConnection(
