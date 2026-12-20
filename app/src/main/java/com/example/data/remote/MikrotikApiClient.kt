@@ -56,15 +56,19 @@ suspend fun saveRouterSettings(
     relayApiKey: String = ""
 ): MikrotikResult<Unit>
 
-    suspend fun createHotspotVoucherUser(
-        routerIp: String,
-        username: String,
-        password: String,
-        server: String,
-        profile: String,
-        voucherCode: String,
-        comment: String
-    ): MikrotikResult<Unit>
+    suspend fun createHotspotVoucherUserWithMode(
+    routerHostPort: String,
+    username: String,
+    password: String,
+    server: String,
+    profile: String,
+    voucherCode: String,
+    comment: String,
+    apiMode: String,
+    limitUptime: String = "",
+    validity: String = ""
+): MikrotikResult<Unit>
+
 
     suspend fun testConnectionWithMode(
         routerHostPort: String,
