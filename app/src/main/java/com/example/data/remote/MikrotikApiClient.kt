@@ -162,9 +162,14 @@ override suspend fun saveRouterSettings(
         if (base.isBlank()) {
             return@withContext MikrotikResult.Error("Relay base URL is empty.")
         }
+val payload = JSONObject()
+    .put("barangay", barangay.trim())
+    .put("routerHostPort", routerHostPort.trim())
+    .put("username", username.trim())
+    .put("password", password)
+    .put("apiMode", apiMode.trim())
 
-        
-
+     
         val reqBuilder = Request.Builder()
             .url("$base/api/router/settings")
             .post(payload.toString().toRequestBody("application/json".toMediaType()))
