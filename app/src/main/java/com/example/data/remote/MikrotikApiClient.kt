@@ -122,6 +122,7 @@ suspend fun saveRouterSettings(
  * - REST API falls back to direct HTTP/HTTPS calls with explicit timeout, auth, and network/CORS errors.
  */
 class OkHttpMikrotikClient(
+    
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
@@ -130,7 +131,22 @@ class OkHttpMikrotikClient(
     private val relayBaseUrl: String = defaultRelayBaseUrl(),
     private val relayApiKey: String = defaultRelayApiKey()
 ) : MikrotikClient {
-    
+    private fun parseJsonOrError(raw: String, code: Int, endpoint: String): Pair<JSONObject?, String?> {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) {
+        return JSONObject() to null
+    }
+    if (trimmed.startsWith("<")) {
+        val snippet = trimmed.replace(Regex("\\s+"), " ").take(120)
+        return null to "Relay returned HTML instead of JSON on $endpoint (HTTP $code): $snippet"
+    }
+    return try {
+        JSONObject(trimmed) to null
+    } catch (e: Exception) {
+        null to "Invalid JSON on $endpoint (HTTP $code): ${e.message}"
+    }
+}
+
 override suspend fun saveRouterSettings(
     barangay: String,
     routerHostPort: String,
@@ -147,12 +163,7 @@ override suspend fun saveRouterSettings(
             return@withContext MikrotikResult.Error("Relay base URL is empty.")
         }
 
-        val payload = JSONObject()
-            .put("barangay", barangay.trim().lowercase())
-            .put("routerHostPort", routerHostPort.trim())
-            .put("username", username.trim())
-            .put("password", password)
-            .put("apiMode", apiMode.trim())
+        
 
         val reqBuilder = Request.Builder()
             .url("$base/api/router/settings")
@@ -165,7 +176,11 @@ override suspend fun saveRouterSettings(
 
         client.newCall(reqBuilder.build()).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
-            val json = if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
+            val (json, parseError) = parseJsonOrError(raw, resp.code, "/api/router/settings")
+if (parseError != null || json == null) {
+    return@withContext MikrotikResult.Error(parseError ?: "Invalid relay response.")
+}
+
             if (!resp.isSuccessful || !json.optBoolean("ok", resp.isSuccessful)) {
                 val msg = json.optString("error")
                     .ifBlank { json.optString("message") }
@@ -260,7 +275,11 @@ override suspend fun createHotspotVoucherUser(
 
         client.newCall(reqBuilder.build()).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
-            val json = if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
+            
+            val (json, parseError) = parseJsonOrError(raw, resp.code, "/api/hotspot/voucher")
+if (parseError != null || json == null) {
+    return@withContext MikrotikResult.Error(parseError ?: "Invalid relay response.")
+}
             if (!resp.isSuccessful || (json.has("ok") && !json.optBoolean("ok", true))) {
                 val msg = json.optString("error")
                     .ifBlank { json.optString("message") }
@@ -292,7 +311,11 @@ override suspend fun createHotspotVoucherUser(
             }
             client.newCall(reqBuilder.build()).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
-                val json = if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
+                val (json, parseError) = parseJsonOrError(raw, resp.code, "/api/auth/reseller-login")
+if (parseError != null || json == null) {
+    return@withContext MikrotikResult.Error(parseError ?: "Invalid relay response.")
+}
+
                 if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
                     return@withContext MikrotikResult.Error(
                         json.optString("error").ifBlank { "Invalid mobile number or password." }
@@ -341,7 +364,11 @@ override suspend fun createHotspotVoucherUser(
 
             client.newCall(reqBuilder.build()).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
-                val json = if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
+                val (json, parseError) = parseJsonOrError(raw, resp.code, "/api/auth/register")
+if (parseError != null || json == null) {
+    return@withContext MikrotikResult.Error(parseError ?: "Invalid relay response.")
+}
+
                 if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
                     return@withContext MikrotikResult.Error(
                         json.optString("error").ifBlank { "Registration failed (${resp.code})." }
@@ -380,7 +407,11 @@ override suspend fun createHotspotVoucherUser(
             }
             client.newCall(reqBuilder.build()).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
-                val json = if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
+                val (json, parseError) = parseJsonOrError(raw, resp.code, "/api/resellers/sync")
+if (parseError != null || json == null) {
+    return@withContext MikrotikResult.Error(parseError ?: "Invalid relay response.")
+}
+
                 if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
                     return@withContext MikrotikResult.Error(
                         json.optString("error").ifBlank { "Sync failed (${resp.code})." }
@@ -404,7 +435,11 @@ override suspend fun createHotspotVoucherUser(
             }
             client.newCall(reqBuilder.build()).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
-                val json = if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
+                val (json, parseError) = parseJsonOrError(raw, resp.code, "/api/resellers")
+if (parseError != null || json == null) {
+    return@withContext MikrotikResult.Error(parseError ?: "Invalid relay response.")
+}
+
                 if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
                     return@withContext MikrotikResult.Error("Failed to load resellers (${resp.code}).")
                 }
