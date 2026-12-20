@@ -14,6 +14,8 @@ import com.example.data.remote.MikrotikResult
 import com.example.data.remote.MikrotikSystemInfo
 import com.example.data.remote.OkHttpMikrotikClient
 import com.example.security.PasswordHasher
+import java.io.BufferedReader
+import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
@@ -178,6 +180,7 @@ class VoucherRepository(
                         ticketPromoDao.insertAll(defaultPromos())
                     }
                     settings = AdminSettingsEntity(
+              
                         id = 1,
                         gcashAccountName = "SanRamon Hotspot Admin",
                         gcashNumber = "09171234567",
@@ -198,6 +201,10 @@ class VoucherRepository(
                         )
                         adminSettingsDao.upsertSettings(settings)
                     }
+                }
+                // Restore barangays from VPS relay if Room DB is empty (e.g., after Clear Cache)
+                if (barangayDao.getCount() == 0) {
+                    pullBarangaysFromRelay(forceMerge = false)
                 }
 
                 if (!settings.sampleBarangaysSeeded && barangayDao.getCount() == 0) {
@@ -220,6 +227,105 @@ class VoucherRepository(
             }
         }
     }
+    private val relayBaseUrl = "http://207.148.65.231:3001"
+
+    suspend fun pullBarangaysFromRelay(forceMerge: Boolean = false): Int =
+        withContext(Dispatchers.IO) {
+            val existing = barangayDao.getAllBarangays()
+            if (!forceMerge && existing.isNotEmpty()) return@withContext existing.size
+
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL("$relayBaseUrl/api/barangays").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 5000
+                    readTimeout = 8000
+                }
+
+                if (conn.responseCode !in 200..299) return@withContext existing.size
+
+                val body = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
+                val root = JSONObject(body)
+                if (!root.optBoolean("ok", false)) return@withContext existing.size
+
+                val arr = root.optJSONArray("barangays") ?: return@withContext existing.size
+                val existingByName = existing.associateBy { it.name.trim().lowercase() }
+                var restored = 0
+
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val name = item.optString("name").trim()
+                    if (name.isEmpty()) continue
+
+                    val local = existingByName[name.lowercase()]
+                    val remotePass = item.optString("apiPassword", "")
+                    val finalPass = if (remotePass.isNotBlank()) remotePass else (local?.apiPassword ?: "")
+
+                    val entity = BarangayEntity(
+                        id = local?.id ?: 0L,
+                        name = name,
+                        remoteHostPort = item.optString("remoteHostPort", local?.remoteHostPort ?: ""),
+                        
+                    apiMode = item.optString("apiMode", local?.apiMode ?: BarangayEntity.API_MODE_ROUTEROS_8728),
+                    apiUsername = item.optString("apiUsername", local?.apiUsername ?: ""),
+                    apiPassword = finalPass,
+                    hotspotServer = item.optString("hotspotServer").ifBlank {
+                        local?.hotspotServer ?: "Vendo-Hotspot"
+                    },
+                    hotspotHeaderName = item.optString("hotspotHeaderName").ifBlank {
+                        local?.hotspotHeaderName ?: "R_WIFI"
+                    },
+                    voucherCodeLength = item.optInt(
+                        "voucherCodeLength",
+                        local?.voucherCodeLength ?: 6
+                    )
+                )
+
+                barangayDao.upsert(entity)
+                restored++
+            }
+            restored
+        } catch (_: Exception) {
+            existing.size
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    suspend fun syncBarangayToRelay(cfg: BarangayEntity): Boolean =
+        withContext(Dispatchers.IO) {
+            var conn: HttpURLConnection? = null
+            try {
+                val payload = JSONObject().apply {
+                    put("id", cfg.name.trim().lowercase())
+                    put("name", cfg.name.trim())
+                    put("remoteHostPort", cfg.remoteHostPort)
+                    put("apiMode", cfg.apiMode)
+                    put("apiUsername", cfg.apiUsername)
+                    if (cfg.apiPassword.isNotBlank()) {
+                        put("apiPassword", cfg.apiPassword)
+                    }
+                    put("hotspotServer", cfg.hotspotServer.ifBlank { "Vendo-Hotspot" })
+                    put("hotspotHeaderName", cfg.hotspotHeaderName.ifBlank { "R_WIFI" })
+                    put("voucherCodeLength", cfg.voucherCodeLength)
+                }
+
+                conn = (URL("$relayBaseUrl/api/barangays").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 5000
+                    readTimeout = 8000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                }
+
+                OutputStreamWriter(conn.outputStream).use { it.write(payload.toString()) }
+                conn.responseCode in 200..299
+            } catch (_: Exception) {
+                false
+            } finally {
+                conn?.disconnect()
+            }
+        }
 
     private suspend fun seedSampleBarangayEcosystem() {
         val now = System.currentTimeMillis()
