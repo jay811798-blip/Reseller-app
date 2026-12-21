@@ -33,7 +33,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-
 data class MonthYearKey(
     val year: Int,
     val monthZeroBased: Int
@@ -1319,12 +1318,8 @@ private fun syncBarangayToRelay(
                 batchItemsJson = VoucherOrderEntity.encodeLineItems(resolvedLines)
             )
             val id = voucherOrderDao.insertOrder(order)
-                  val savedOrder = order.copy(id = id)
-            syncPendingOrderToServer(savedOrder)
-            AuthResult.Success(savedOrder)
-
-
-        
+            AuthResult.Success(order.copy(id = id))
+        }
     }
 
     suspend fun approveOrderAndGenerateTickets(orderId: Long): AuthResult<VoucherOrderEntity> =
@@ -1446,12 +1441,6 @@ private fun syncBarangayToRelay(
                 headerSnapshot = headerSnapshot,
                 approvalTime = approvalTime
             )
-                        syncApprovedTicketToServer(
-                order = order.copy(status = VoucherOrderEntity.STATUS_APPROVED),
-                vouchers = allCodesList,
-                approvedBy = "admin"
-            )
-
         }
 
     suspend fun approveOrderOfflinePreview(orderId: Long): AuthResult<VoucherOrderEntity> =
@@ -1705,9 +1694,9 @@ private fun syncBarangayToRelay(
 
         fun formatPromoLabel(price: Double, title: String): String {
             val priceText = if (price % 1.0 == 0.0) {
-                "₱${price.toInt()}"
+                "â‚±${price.toInt()}"
             } else {
-                "₱${"%.2f".format(price)}"
+                "â‚±${"%.2f".format(price)}"
             }
             return "$priceText - $title"
         }
