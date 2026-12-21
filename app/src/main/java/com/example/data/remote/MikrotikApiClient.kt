@@ -109,6 +109,34 @@ suspend fun saveRouterSettings(
     suspend fun fetchResellers(
         relayBaseUrl: String = "http://207.148.65.231:3001"
     ): MikrotikResult<List<RelayResellerProfile>>
+    suspend fun uploadProof(
+        dataUrl: String,
+        relayBaseUrl: String = "http://207.148.65.231:3001"
+    ): MikrotikResult<String>
+
+    suspend fun createTicketOnServer(
+        ticketJson: JSONObject,
+        relayBaseUrl: String = "http://207.148.65.231:3001"
+    ): MikrotikResult<JSONObject>
+
+    suspend fun approveTicketOnServer(
+        ticketId: String,
+        vouchers: List<String>,
+        proofUrl: String,
+        approvedBy: String = "admin",
+        relayBaseUrl: String = "http://207.148.65.231:3001"
+    ): MikrotikResult<JSONObject>
+
+    suspend fun getTicketsByMobile(
+        mobile: String,
+        relayBaseUrl: String = "http://207.148.65.231:3001"
+    ): MikrotikResult<List<JSONObject>>
+
+    suspend fun markVoucherUsedOnServer(
+        ticketId: String,
+        code: String,
+        relayBaseUrl: String = "http://207.148.65.231:3001"
+    ): MikrotikResult<Unit>
 
 }
 
@@ -198,6 +226,166 @@ if (parseError != null || json == null) {
         MikrotikResult.Error(e.message ?: "Relay router settings push failed.")
     }
 }
+    override suspend fun uploadProof(
+        dataUrl: String,
+        relayBaseUrl: String
+    ): MikrotikResult<String> = withContext(Dispatchers.IO) {
+        try {
+            if (!dataUrl.startsWith("data:image/")) return@withContext MikrotikResult.Success("")
+            val base = normalizeRelayBaseUrl(relayBaseUrl) ?: relayBaseUrl.trim().trimEnd('/')
+            val payload = JSONObject().put("dataUrl", dataUrl)
+            val reqBuilder = Request.Builder()
+                .url("$base/api/upload-proof")
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .header("Content-Type", "application/json")
+            if (relayApiKey.isNotBlank()) reqBuilder.header("x-api-key", relayApiKey.trim())
+
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val (json, parseError) = parseJsonOrError(raw, resp.code, "/api/upload-proof")
+                if (parseError != null || json == null) {
+                    return@withContext MikrotikResult.Error(parseError ?: "Invalid upload response.")
+                }
+                if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                    return@withContext MikrotikResult.Error(json.optString("error", "Upload failed"))
+                }
+                val relUrl = json.optString("url", "")
+                val fullUrl = if (relUrl.startsWith("http")) relUrl else "$base$relUrl"
+                MikrotikResult.Success(fullUrl)
+            }
+        } catch (e: Exception) {
+            MikrotikResult.Error(e.message ?: "Proof upload failed.")
+        }
+    }
+
+    override suspend fun createTicketOnServer(
+        ticketJson: JSONObject,
+        relayBaseUrl: String
+    ): MikrotikResult<JSONObject> = withContext(Dispatchers.IO) {
+        try {
+            val base = normalizeRelayBaseUrl(relayBaseUrl) ?: relayBaseUrl.trim().trimEnd('/')
+            val reqBuilder = Request.Builder()
+                .url("$base/api/tickets")
+                .post(ticketJson.toString().toRequestBody("application/json".toMediaType()))
+                .header("Content-Type", "application/json")
+            if (relayApiKey.isNotBlank()) reqBuilder.header("x-api-key", relayApiKey.trim())
+
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val (json, parseError) = parseJsonOrError(raw, resp.code, "/api/tickets")
+                if (parseError != null || json == null) {
+                    return@withContext MikrotikResult.Error(parseError ?: "Invalid ticket response.")
+                }
+                if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                    return@withContext MikrotikResult.Error(json.optString("error", "Create ticket failed"))
+                }
+                MikrotikResult.Success(json.optJSONObject("ticket") ?: ticketJson)
+            }
+        } catch (e: Exception) {
+            MikrotikResult.Error(e.message ?: "Create ticket failed.")
+        }
+    }
+
+    override suspend fun approveTicketOnServer(
+        ticketId: String,
+        vouchers: List<String>,
+        proofUrl: String,
+        approvedBy: String,
+        relayBaseUrl: String
+    ): MikrotikResult<JSONObject> = withContext(Dispatchers.IO) {
+        try {
+            val base = normalizeRelayBaseUrl(relayBaseUrl) ?: relayBaseUrl.trim().trimEnd('/')
+            val arr = org.json.JSONArray()
+            vouchers.forEach { arr.put(it) }
+            val payload = JSONObject()
+                .put("vouchers", arr)
+                .put("proofUrl", proofUrl)
+                .put("approvedBy", approvedBy)
+
+            val reqBuilder = Request.Builder()
+                .url("$base/api/tickets/${java.net.URLEncoder.encode(ticketId, "UTF-8")}/approve")
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .header("Content-Type", "application/json")
+            if (relayApiKey.isNotBlank()) reqBuilder.header("x-api-key", relayApiKey.trim())
+
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val (json, parseError) = parseJsonOrError(raw, resp.code, "/api/tickets/approve")
+                if (parseError != null || json == null) {
+                    return@withContext MikrotikResult.Error(parseError ?: "Invalid approve response.")
+                }
+                if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                    return@withContext MikrotikResult.Error(json.optString("error", "Approve failed"))
+                }
+                MikrotikResult.Success(json.optJSONObject("ticket") ?: JSONObject())
+            }
+        } catch (e: Exception) {
+            MikrotikResult.Error(e.message ?: "Approve ticket failed.")
+        }
+    }
+
+    override suspend fun getTicketsByMobile(
+        mobile: String,
+        relayBaseUrl: String
+    ): MikrotikResult<List<JSONObject>> = withContext(Dispatchers.IO) {
+        try {
+            val base = normalizeRelayBaseUrl(relayBaseUrl) ?: relayBaseUrl.trim().trimEnd('/')
+            val clean = mobile.filter { it.isDigit() }
+            val reqBuilder = Request.Builder()
+                .url("$base/api/tickets?mobile=${java.net.URLEncoder.encode(clean, "UTF-8")}")
+                .get()
+            if (relayApiKey.isNotBlank()) reqBuilder.header("x-api-key", relayApiKey.trim())
+
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val (json, parseError) = parseJsonOrError(raw, resp.code, "/api/tickets")
+                if (parseError != null || json == null) {
+                    return@withContext MikrotikResult.Error(parseError ?: "Invalid tickets response.")
+                }
+                if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                    return@withContext MikrotikResult.Error(json.optString("error", "Fetch tickets failed"))
+                }
+                val arr = json.optJSONArray("tickets") ?: org.json.JSONArray()
+                val list = mutableListOf<JSONObject>()
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { list.add(it) }
+                }
+                MikrotikResult.Success(list)
+            }
+        } catch (e: Exception) {
+            MikrotikResult.Error(e.message ?: "Fetch tickets failed.")
+        }
+    }
+
+    override suspend fun markVoucherUsedOnServer(
+        ticketId: String,
+        code: String,
+        relayBaseUrl: String
+    ): MikrotikResult<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val base = normalizeRelayBaseUrl(relayBaseUrl) ?: relayBaseUrl.trim().trimEnd('/')
+            val payload = JSONObject().put("code", code)
+            val reqBuilder = Request.Builder()
+                .url("$base/api/tickets/${java.net.URLEncoder.encode(ticketId, "UTF-8")}/mark-used")
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .header("Content-Type", "application/json")
+            if (relayApiKey.isNotBlank()) reqBuilder.header("x-api-key", relayApiKey.trim())
+
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val (json, parseError) = parseJsonOrError(raw, resp.code, "/api/tickets/mark-used")
+                if (parseError != null || json == null) {
+                    return@withContext MikrotikResult.Error(parseError ?: "Invalid mark-used response.")
+                }
+                if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                    return@withContext MikrotikResult.Error(json.optString("error", "Mark used failed"))
+                }
+                MikrotikResult.Success(Unit)
+            }
+        } catch (e: Exception) {
+            MikrotikResult.Error(e.message ?: "Mark voucher used failed.")
+        }
+    }
 
     override suspend fun testConnection(
         routerIp: String,
