@@ -1449,7 +1449,9 @@ private fun syncBarangayToRelay(
                 vouchers = allCodesList,
                 approvedBy = "admin"
             )
-
+val approvedOrder = voucherOrderDao.getOrderById(orderId)
+    ?: order.copy(status = VoucherOrderEntity.STATUS_APPROVED)
+AuthResult.Success(approvedOrder)
         }
 
     suspend fun approveOrderOfflinePreview(orderId: Long): AuthResult<VoucherOrderEntity> =
