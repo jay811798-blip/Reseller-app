@@ -1444,6 +1444,12 @@ private fun syncBarangayToRelay(
                 headerSnapshot = headerSnapshot,
                 approvalTime = approvalTime
             )
+                        syncApprovedTicketToServer(
+                order = order.copy(status = VoucherOrderEntity.STATUS_APPROVED),
+                vouchers = allCodesList,
+                approvedBy = "admin"
+            )
+
         }
 
     suspend fun approveOrderOfflinePreview(orderId: Long): AuthResult<VoucherOrderEntity> =
