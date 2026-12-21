@@ -32,6 +32,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 
 data class MonthYearKey(
     val year: Int,
@@ -170,6 +171,81 @@ class VoucherRepository(
 
     fun observeReseller(resellerId: Long): Flow<ResellerEntity?> =
         resellerDao.observeById(resellerId)
+    private fun relayBaseUrlForRepository(): String = "http://207.148.65.231:3001"
+
+    private suspend fun uploadReceiptIfNeeded(rawPath: String?): String {
+        val trimmed = rawPath?.trim().orEmpty()
+        if (trimmed.isBlank()) return ""
+        if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return trimmed
+        if (trimmed.startsWith("data:image/")) {
+            return when (val res = mikrotikClient.uploadProof(trimmed, relayBaseUrlForRepository())) {
+                is MikrotikResult.Success -> res.data
+                is MikrotikResult.Error -> ""
+            }
+        }
+        return ""
+    }
+
+    private suspend fun syncPendingOrderToServer(order: VoucherOrderEntity) {
+        try {
+            val proofUrl = uploadReceiptIfNeeded(order.receiptImagePath)
+            val payload = JSONObject()
+                .put("id", order.id.toString())
+                .put("resellerId", order.resellerId)
+                .put("resellerName", order.resellerName)
+                .put("mobile", order.resellerMobileNumber)
+                .put("barangayId", order.barangayId ?: JSONObject.NULL)
+                .put("originBarangay", order.originBarangay)
+                .put("promoTitle", order.promoTitle)
+                .put("mikrotikProfile", order.mikrotikProfile)
+                .put("quantity", order.quantity)
+                .put("totalPrice", order.totalPrice)
+                .put("netAmountToPay", order.netAmountToPay)
+                .put("gcashRefNumber", order.gcashRefNumber)
+                .put("proofUrl", proofUrl)
+                .put("status", order.status)
+            mikrotikClient.createTicketOnServer(payload, relayBaseUrlForRepository())
+        } catch (_: Exception) {
+        }
+    }
+
+    private suspend fun syncApprovedTicketToServer(
+        order: VoucherOrderEntity,
+        vouchers: List<String>,
+        approvedBy: String = "admin"
+    ) {
+        try {
+            val proofUrl = uploadReceiptIfNeeded(order.receiptImagePath)
+            mikrotikClient.approveTicketOnServer(
+                ticketId = order.id.toString(),
+                vouchers = vouchers,
+                proofUrl = proofUrl,
+                approvedBy = approvedBy,
+                relayBaseUrl = relayBaseUrlForRepository()
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    private suspend fun fetchServerTicketsSafely(mobile: String): List<JSONObject> {
+        if (mobile.isBlank()) return emptyList()
+        return when (val res = mikrotikClient.getTicketsByMobile(mobile, relayBaseUrlForRepository())) {
+            is MikrotikResult.Success -> res.data
+            is MikrotikResult.Error -> emptyList()
+        }
+    }
+
+    private suspend fun syncVoucherUsedToServer(orderId: Long, code: String) {
+        if (code.isBlank()) return
+        try {
+            mikrotikClient.markVoucherUsedOnServer(
+                ticketId = orderId.toString(),
+                code = code.trim(),
+                relayBaseUrl = relayBaseUrlForRepository()
+            )
+        } catch (_: Exception) {
+        }
+    }
 
     suspend fun ensureDefaultsSeeded() {
         withContext(Dispatchers.IO) {
@@ -1243,8 +1319,12 @@ private fun syncBarangayToRelay(
                 batchItemsJson = VoucherOrderEntity.encodeLineItems(resolvedLines)
             )
             val id = voucherOrderDao.insertOrder(order)
-            AuthResult.Success(order.copy(id = id))
-        }
+                  val savedOrder = order.copy(id = id)
+            syncPendingOrderToServer(savedOrder)
+            AuthResult.Success(savedOrder)
+
+
+        
     }
 
     suspend fun approveOrderAndGenerateTickets(orderId: Long): AuthResult<VoucherOrderEntity> =
@@ -1366,6 +1446,12 @@ private fun syncBarangayToRelay(
                 headerSnapshot = headerSnapshot,
                 approvalTime = approvalTime
             )
+                        syncApprovedTicketToServer(
+                order = order.copy(status = VoucherOrderEntity.STATUS_APPROVED),
+                vouchers = allCodesList,
+                approvedBy = "admin"
+            )
+
         }
 
     suspend fun approveOrderOfflinePreview(orderId: Long): AuthResult<VoucherOrderEntity> =
