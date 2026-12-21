@@ -209,9 +209,12 @@ class VoucherRepository(
                         adminSettingsDao.upsertSettings(settings)
                     }
                 }
-                // Restore barangays from VPS relay if Room DB is empty (e.g., after Clear Cache)
+                // Restore barangays and custom promos from VPS relay if Room DB is empty (e.g., after Clear Data)
                 if (barangayDao.getCount() == 0) {
-                    pullBarangaysFromRelay(forceMerge = false)
+                    val (restoredCount, _, reached) = relaySync.hydrateBarangaysAndPromos()
+                    if (!reached || restoredCount == 0) {
+                        pullBarangaysFromRelay(forceMerge = false)
+                    }
                 }
 
                 if (!settings.sampleBarangaysSeeded && barangayDao.getCount() == 0) {
@@ -223,10 +226,13 @@ class VoucherRepository(
                         )
                     )
                 } else {
-                    // Backfill per-barangay promos for any existing barangays (e.g., after DB migration v5 -> v6)
+                    // Backfill per-barangay promos only for barangays without server-managed custom promos
+                    val remotePromoBarangayIds = relaySync.lastRemotePromoBarangayIds
                     val existingBarangays = barangayDao.getAllBarangays()
                     existingBarangays.forEachIndexed { index, barangay ->
-                        if (ticketPromoDao.getCountForBarangay(barangay.id) == 0) {
+                        if (barangay.id !in remotePromoBarangayIds &&
+                            ticketPromoDao.getCountForBarangay(barangay.id) == 0
+                        ) {
                             ticketPromoDao.insertAll(samplePromosForBarangay(barangay.id, index))
                         }
                     }
@@ -860,7 +866,13 @@ private fun syncBarangayToRelay(
         }
         entity.copy(id = id) to savedPromos
     }
-    syncBarangayToRelay(created.first, created.second)
+    runCatching {
+        relaySync.pushBarangayAndPromosToServer(
+            barangay = created.first,
+            promos = created.second,
+            hasCustomPromos = initialPromos != null
+        )
+    }
     AuthResult.Success(created.first)
 
     }
@@ -915,7 +927,14 @@ private fun syncBarangayToRelay(
             voucherCodeCharset = voucherCodeCharset
         )
         barangayDao.updateBarangay(updated)
-         syncBarangayToRelay(updated, ticketPromoDao.getPromosForBarangay(updated.id))
+        runCatching {
+            val promos = ticketPromoDao.getPromosForBarangay(updated.id)
+            relaySync.pushBarangayAndPromosToServer(
+                barangay = updated,
+                promos = promos,
+                hasCustomPromos = promos.isNotEmpty()
+            )
+        }
        AuthResult.Success(updated)
     }
 
@@ -1135,7 +1154,7 @@ private fun syncBarangayToRelay(
 
     suspend fun deleteReseller(resellerId: Long): AuthResult<ResellerEntity> =
         withContext(Dispatchers.IO) {
-            database.withTransaction {
+            val result = database.withTransaction {
                 val reseller = resellerDao.getById(resellerId)
                     ?: return@withTransaction AuthResult.Error("Reseller account not found.")
                 voucherOrderDao.deletePendingOrdersForReseller(resellerId)
@@ -1145,6 +1164,27 @@ private fun syncBarangayToRelay(
                 }
                 AuthResult.Success(reseller)
             }
+            if (result is AuthResult.Success) {
+                runCatching { relaySync.deleteResellerFromServer(result.data.mobileNumber) }
+            }
+            result
+        }
+
+    suspend fun deleteBarangay(barangayId: Long): AuthResult<BarangayEntity> =
+        withContext(Dispatchers.IO) {
+            val result = database.withTransaction {
+                val barangay = barangayDao.getBarangayById(barangayId)
+                    ?: return@withTransaction AuthResult.Error("Barangay not found.")
+                val deleted = barangayDao.deleteBarangayById(barangayId)
+                if (deleted == 0) {
+                    return@withTransaction AuthResult.Error("Failed to remove barangay.")
+                }
+                AuthResult.Success(barangay)
+            }
+            if (result is AuthResult.Success) {
+                runCatching { relaySync.deleteBarangayFromServer(result.data.name) }
+            }
+            result
         }
 
     suspend fun submitOrder(

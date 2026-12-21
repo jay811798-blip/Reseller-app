@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,7 +26,9 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.CalendarMonth
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Percent
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.ReceiptLong
@@ -64,22 +67,32 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import com.example.BuildConfig
 import com.example.R
 import com.example.data.local.entity.ResellerEntity
 import com.example.data.local.entity.VoucherOrderEntity
 import com.example.data.repository.MonthYearKey
 import com.example.data.repository.PromoMonthlyBreakdown
+import com.example.data.repository.RelaySyncRepository
 import com.example.data.repository.VoucherRepository
 import com.example.ui.components.BannerType
 import com.example.ui.components.StatusBanner
 import com.example.ui.theme.ApprovedGreenContainer
 import com.example.ui.theme.ApprovedGreenContent
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.util.StorageHelper
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -911,6 +924,193 @@ private fun ApprovedHistoryRow(
                     color = MaterialTheme.colorScheme.secondary,
                     fontWeight = FontWeight.SemiBold
                 )
+            }
+
+            val proofContext = LocalContext.current
+            val rawProof = order.receiptImagePath?.trim().orEmpty()
+            val resolvedProofUrl = remember(rawProof) {
+                if (rawProof.isBlank()) null
+                else RelaySyncRepository.resolveImageUrl(rawProof, BuildConfig.MIKROTIK_RELAY_BASE_URL)
+            }
+            val proofModel: Any? = remember(resolvedProofUrl) {
+                val path = resolvedProofUrl?.takeIf { it.isNotBlank() } ?: return@remember null
+                when {
+                    RelaySyncRepository.isRemoteUrl(path) -> path
+                    path.startsWith("content://", ignoreCase = true) ||
+                        path.startsWith("file://", ignoreCase = true) -> Uri.parse(path)
+                    else -> StorageHelper.safeExistingFile(path)
+                }
+            }
+            val proofLabel = remember(resolvedProofUrl) {
+                val path = resolvedProofUrl.orEmpty()
+                when {
+                    RelaySyncRepository.isRemoteUrl(path) ->
+                        path.substringAfterLast('/').ifBlank { "Uploaded proof" }
+                    path.startsWith("content://", ignoreCase = true) ||
+                        path.startsWith("file://", ignoreCase = true) ->
+                        path.substringAfterLast('/').ifBlank { "Local receipt screenshot" }
+                    else -> StorageHelper.safeExistingFile(path)?.name ?: "Uploaded proof"
+                }
+            }
+            var showProofViewer by rememberSaveable(order.id) { mutableStateOf(false) }
+
+            if (proofModel != null) {
+                Surface(
+                    onClick = { showProofViewer = true },
+                    color = MaterialTheme.colorScheme.surface,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp)
+                        .minimumInteractiveComponentSize()
+                        .testTag("history_order_proof_preview_${order.id}")
+                ) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            AsyncImage(
+                                model = remember(resolvedProofUrl) {
+                                    ImageRequest.Builder(proofContext)
+                                        .data(proofModel)
+                                        .size(200)
+                                        .crossfade(true)
+                                        .build()
+                                },
+                                contentDescription = "Payment proof thumbnail",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                            )
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    text = "GCash Proof Screenshot",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = proofLabel,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { showProofViewer = true },
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .testTag("view_proof_button_${order.id}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Image,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "View Proof Screenshot",
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (showProofViewer && proofModel != null) {
+                Dialog(
+                    onDismissRequest = { showProofViewer = false },
+                    properties = DialogProperties(usePlatformDefaultWidth = false)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 16.dp, vertical = 20.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Proof Screenshot • Order #${order.id}",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = proofLabel,
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color.White.copy(alpha = 0.75f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { showProofViewer = false },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("close_proof_viewer_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Close proof screenshot",
+                                        tint = Color.White
+                                    )
+                                }
+                            }
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f)
+                                    .padding(vertical = 12.dp)
+                            ) {
+                                AsyncImage(
+                                    model = remember(resolvedProofUrl) {
+                                        ImageRequest.Builder(proofContext)
+                                            .data(proofModel)
+                                            .crossfade(true)
+                                            .build()
+                                    },
+                                    contentDescription = "Full-screen payment proof screenshot",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                            Button(
+                                onClick = { showProofViewer = false },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                            ) {
+                                Text("Close")
+                            }
+                        }
+                    }
+                }
             }
         }
     }

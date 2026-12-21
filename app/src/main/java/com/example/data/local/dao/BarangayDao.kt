@@ -52,4 +52,7 @@ interface BarangayDao {
         message: String,
         testedAt: Long
     ): Int
+
+    @Query("DELETE FROM barangays WHERE id = :barangayId")
+    suspend fun deleteBarangayById(barangayId: Long): Int
 }
