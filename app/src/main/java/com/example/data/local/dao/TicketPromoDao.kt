@@ -51,4 +51,13 @@ interface TicketPromoDao {
 
     @Query("DELETE FROM ticket_promos WHERE id = :id")
     suspend fun deletePromoById(id: Long)
+
+    @Query(
+        """
+        UPDATE ticket_promos
+        SET title = REPLACE(REPLACE(title, 'â‚±', '₱'), 'â,±', '₱')
+        WHERE title LIKE '%â‚±%' OR title LIKE '%â,±%'
+        """
+    )
+    suspend fun repairPromoMojibake(): Int
 }

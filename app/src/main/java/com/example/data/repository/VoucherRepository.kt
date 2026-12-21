@@ -224,6 +224,9 @@ class VoucherRepository(
                         }
                     }
                 }
+                // Repair any existing mojibake peso symbols (â‚± / â,± -> ₱) in place without resetting data
+                ticketPromoDao.repairPromoMojibake()
+                voucherOrderDao.repairPromoMojibake()
             }
         }
     }
@@ -1619,11 +1622,12 @@ private fun syncBarangayToRelay(
 
         fun formatPromoLabel(price: Double, title: String): String {
             val priceText = if (price % 1.0 == 0.0) {
-                "â‚±${price.toInt()}"
+                "₱${price.toInt()}"
             } else {
-                "â‚±${"%.2f".format(price)}"
+                "₱${"%.2f".format(Locale.US, price)}"
             }
-            return "$priceText - $title"
+            val cleanTitle = VoucherOrderEntity.normalizePesoText(title).trim()
+            return "$priceText - $cleanTitle"
         }
 
         fun defaultPromoDrafts(): List<PromoDraft> = listOf(

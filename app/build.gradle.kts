@@ -1,3 +1,4 @@
+import java.util.Properties
 
 plugins {
   alias(libs.plugins.android.application)
@@ -19,13 +20,26 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-             val relayUrl = System.getenv("MIKROTIK_RELAY_BASE_URL")
-                    ?.takeIf { it.isNotBlank() }
-                    ?: System.getenv("VITE_MIKROTIK_RELAY_BASE_URL")
-                        ?.takeIf { it.isNotBlank() }
-                    ?: "http://207.148.65.231:3001"
-                buildConfigField("String", "MIKROTIK_RELAY_BASE_URL", "\"$relayUrl\"")
-                buildConfigField("String", "VITE_MIKROTIK_RELAY_BASE_URL", "\"$relayUrl\"")
+        val envProps = Properties().apply {
+            val envFile = rootProject.file(".env")
+            if (envFile.exists()) {
+                envFile.inputStream().use { load(it) }
+            }
+        }
+        fun resolveBuildString(key: String, fallback: String = ""): String =
+            envProps.getProperty(key)?.trim()?.trim('"')?.takeIf { it.isNotBlank() }
+                ?: System.getenv(key)?.trim()?.takeIf { it.isNotBlank() }
+                ?: fallback
+        fun escapeJavaString(value: String): String =
+            value.replace("\\", "\\\\").replace("\"", "\\\"")
+
+        val relayUrl = resolveBuildString("MIKROTIK_RELAY_BASE_URL")
+            .ifBlank { resolveBuildString("VITE_MIKROTIK_RELAY_BASE_URL") }
+            .ifBlank { "http://207.148.65.231:3001" }
+        val relayApiKey = resolveBuildString("MIKROTIK_RELAY_API_KEY")
+        buildConfigField("String", "MIKROTIK_RELAY_BASE_URL", "\"${escapeJavaString(relayUrl)}\"")
+        buildConfigField("String", "VITE_MIKROTIK_RELAY_BASE_URL", "\"${escapeJavaString(relayUrl)}\"")
+        buildConfigField("String", "MIKROTIK_RELAY_API_KEY", "\"${escapeJavaString(relayApiKey)}\"")
 
   }
 
@@ -64,7 +78,7 @@ android {
     debug {
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
-      
+      signingConfig = signingConfigs.getByName("debugConfig")
     }
   }
   compileOptions {
@@ -85,6 +99,8 @@ secrets {
   propertiesFileName = ".env"
   defaultPropertiesFileName = ".env.example"
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
+  ignoreList.add("MIKROTIK_RELAY_API_KEY")
+  ignoreList.add("MIKROTIK_RELAY_BASE_URL")
 }
 
 

@@ -73,7 +73,7 @@ data class VoucherOrderEntity(
             return@runCatching parsed
         }
         val safeQty = quantity.coerceAtLeast(0)
-        val safeTitle = promoTitle.ifBlank { "Ticket Promo" }
+        val safeTitle = normalizePesoText(promoTitle).ifBlank { "Ticket Promo" }
         listOf(
             OrderLineItem(
                 promoId = promoId,
@@ -103,11 +103,11 @@ data class VoucherOrderEntity(
             } else {
                 "₱${"%.2f".format(Locale.US, price)}"
             }
-            val duration = item.promoDuration.ifBlank { extractDurationLabel(item.promoTitle) }
+            val duration = normalizePesoText(item.promoDuration.ifBlank { extractDurationLabel(item.promoTitle) })
             "${item.quantity.coerceAtLeast(0)}x $priceText ($duration)"
         }
         "$parts • Total: ${quantity.coerceAtLeast(0)} pcs"
-    }.getOrDefault("${promoTitle.ifBlank { "Ticket Order" }} • Total: ${quantity.coerceAtLeast(0)} pcs")
+    }.getOrDefault("${normalizePesoText(promoTitle).ifBlank { "Ticket Order" }} • Total: ${quantity.coerceAtLeast(0)} pcs")
 
     fun stubEntries(): List<VoucherStubEntry> = runCatching {
         val items = lineItems()
@@ -118,7 +118,7 @@ data class VoucherOrderEntity(
                 else VoucherStubEntry(
                     code = clean,
                     unitPrice = safeDouble(item.unitPrice),
-                    promoTitle = item.promoTitle.ifBlank { promoTitle.ifBlank { "Ticket Promo" } },
+                    promoTitle = normalizePesoText(item.promoTitle).ifBlank { normalizePesoText(promoTitle).ifBlank { "Ticket Promo" } },
                     mikrotikProfile = item.mikrotikProfile.ifBlank { mikrotikProfile.ifBlank { "default" } }
                 )
             }
@@ -130,7 +130,7 @@ data class VoucherOrderEntity(
             VoucherStubEntry(
                 code = code,
                 unitPrice = safeDouble(unitPrice),
-                promoTitle = promoTitle.ifBlank { "Ticket Promo" },
+                promoTitle = normalizePesoText(promoTitle).ifBlank { "Ticket Promo" },
                 mikrotikProfile = mikrotikProfile.ifBlank { "default" }
             )
         }
@@ -144,12 +144,16 @@ data class VoucherOrderEntity(
         private fun safeDouble(value: Double): Double =
             if (value.isNaN() || value.isInfinite() || value < 0.0) 0.0 else value
 
+        fun normalizePesoText(raw: String): String =
+            raw.replace("â‚±", "₱").replace("â,±", "₱")
+
         fun extractDurationLabel(formattedPromoTitle: String): String {
-            val idx = formattedPromoTitle.indexOf(" - ")
-            return if (idx >= 0 && idx + 3 < formattedPromoTitle.length) {
-                formattedPromoTitle.substring(idx + 3).trim()
+            val clean = normalizePesoText(formattedPromoTitle)
+            val idx = clean.indexOf(" - ")
+            return if (idx >= 0 && idx + 3 < clean.length) {
+                clean.substring(idx + 3).trim()
             } else {
-                formattedPromoTitle.trim()
+                clean.trim()
             }
         }
 
@@ -196,8 +200,8 @@ data class VoucherOrderEntity(
                         add(
                             OrderLineItem(
                                 promoId = obj.optLong("promoId", 0L),
-                                promoTitle = obj.optString("promoTitle", ""),
-                                promoDuration = obj.optString("promoDuration", ""),
+                                promoTitle = normalizePesoText(obj.optString("promoTitle", "")),
+                                promoDuration = normalizePesoText(obj.optString("promoDuration", "")),
                                 mikrotikProfile = obj.optString("mikrotikProfile", ""),
                                 unitPrice = safeDouble(obj.optDouble("unitPrice", 0.0)),
                                 quantity = obj.optInt("quantity", 0).coerceAtLeast(0),

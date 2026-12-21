@@ -73,4 +73,17 @@ interface VoucherOrderDao {
 
     @Query("DELETE FROM voucher_orders WHERE resellerId = :resellerId AND status = 'PENDING'")
     suspend fun deletePendingOrdersForReseller(resellerId: Long): Int
+
+    @Query(
+        """
+        UPDATE voucher_orders
+        SET promoTitle = REPLACE(REPLACE(promoTitle, 'â‚±', '₱'), 'â,±', '₱'),
+            batchItemsJson = REPLACE(REPLACE(batchItemsJson, 'â‚±', '₱'), 'â,±', '₱')
+        WHERE promoTitle LIKE '%â‚±%'
+           OR promoTitle LIKE '%â,±%'
+           OR batchItemsJson LIKE '%â‚±%'
+           OR batchItemsJson LIKE '%â,±%'
+        """
+    )
+    suspend fun repairPromoMojibake(): Int
 }
