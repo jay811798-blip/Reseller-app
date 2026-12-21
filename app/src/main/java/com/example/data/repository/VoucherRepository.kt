@@ -282,14 +282,7 @@ class VoucherRepository(
                     pullBarangaysFromRelay(forceMerge = false)
                 }
 
-                if (!settings.sampleBarangaysSeeded && barangayDao.getCount() == 0) {
-                    seedSampleBarangayEcosystem()
-                    adminSettingsDao.upsertSettings(
-                        settings.copy(
-                            sampleBarangaysSeeded = true,
-                            updatedAt = System.currentTimeMillis()
-                        )
-                    )
+                
                 } else {
                     // Backfill per-barangay promos for any existing barangays (e.g., after DB migration v5 -> v6)
                     val existingBarangays = barangayDao.getAllBarangays()
