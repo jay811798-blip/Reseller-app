@@ -1,0 +1,14 @@
+[
+  {
+    "id": "masaga",
+    "name": "masaga",
+    "remoteHostPort": "10.66.0.3:8728",
+    "apiMode": "api",
+    "apiUsername": "admin2",
+    "apiPassword": "",
+    "hotspotServer": "Vendo-Hotspot",
+    "hotspotHeaderName": "R_WIFI",
+    "voucherCodeLength": 6,
+    "updatedAt": "2026-12-20T05:15:38.934Z"
+  }
+]
