@@ -55,7 +55,8 @@ data class VoucherOrderEntity(
     val createdAt: Long = System.currentTimeMillis(),
     val approvedAt: Long? = null,
     val rejectedAt: Long? = null,
-    val batchItemsJson: String = ""
+    val batchItemsJson: String = "",
+    val remoteId: String = ""
 ) {
     fun codesList(): List<String> = runCatching {
         generatedCodes.split("\n").map { it.trim() }.filter { it.isNotEmpty() }

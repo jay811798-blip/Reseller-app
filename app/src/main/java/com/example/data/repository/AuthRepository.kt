@@ -30,6 +30,7 @@ class AuthRepository(
     private val resellerDao = database.resellerDao()
     private val activationCodeDao = database.activationCodeDao()
     private val barangayDao = database.barangayDao()
+    private val relaySync = RelaySyncRepository(database, relayBaseUrl)
     private val seedMutex = Mutex()
     private val secureRandom = SecureRandom()
 
@@ -262,6 +263,7 @@ suspend fun updateAdminCredentials(
 
         return@withContext try {
             activationCodeDao.insertAll(generatedCodes)
+            runCatching { relaySync.pushActivationCodesToServer(generatedCodes) }
             AuthResult.Success(generatedCodes)
         } catch (_: SQLiteConstraintException) {
             AuthResult.Error("Failed to save generated activation codes. Please try again.")
@@ -447,7 +449,9 @@ suspend fun updateAdminCredentials(
                 createdAt = System.currentTimeMillis()
             )
             val id = resellerDao.insertReseller(reseller)
-            AuthResult.Success(reseller.copy(id = id))
+            val saved = reseller.copy(id = id)
+            runCatching { relaySync.pushResellerToServer(saved) }
+            AuthResult.Success(saved)
         } catch (_: SQLiteConstraintException) {
             AuthResult.Error("This mobile number is already registered.")
         }
@@ -518,34 +522,43 @@ suspend fun loginReseller(
                 ?.takeIf { it.isNotBlank() }
             ?: normalizedNumber
 
-        val commissionRate = resellerJson?.optDouble("commissionRate", 0.0) ?: 0.0
-        val originBarangay = resellerJson?.optString("barangay").orEmpty()
+        val commissionRate = if (resellerJson != null && resellerJson.has("commissionRate") && !resellerJson.isNull("commissionRate")) {
+            resellerJson.optDouble("commissionRate", 0.0)
+        } else {
+            null
+        }
+        val originBarangay = resellerJson?.optString("barangay")
+            ?.ifBlank { resellerJson.optString("originBarangay") }
+            .orEmpty()
+        val matchedBarangay = if (originBarangay.isNotBlank()) barangayDao.findByName(originBarangay) else null
         val passwordHash = PasswordHasher.hash(password)
 
         val existing = resellerDao.findByMobileNumber(normalizedNumber)
-        val entity = if (existing != null) {
-            existing.copy(
+        val savedReseller = if (existing != null) {
+            val updated = existing.copy(
                 fullName = fullName,
-                passwordHash = passwordHash
+                passwordHash = passwordHash,
+                commissionRate = commissionRate ?: existing.commissionRate,
+                barangayId = matchedBarangay?.id ?: existing.barangayId,
+                originBarangay = matchedBarangay?.originLabel ?: originBarangay.ifBlank { existing.originBarangay }
             )
+            resellerDao.updateReseller(updated)
+            updated
         } else {
-            ResellerEntity(
+            val created = ResellerEntity(
                 fullName = fullName,
                 mobileNumber = normalizedNumber,
                 passwordHash = passwordHash,
-                commissionRate = commissionRate,
-                barangayId = null,
-                originBarangay = originBarangay,
+                commissionRate = commissionRate ?: 0.0,
+                barangayId = matchedBarangay?.id,
+                originBarangay = matchedBarangay?.originLabel ?: originBarangay,
                 createdAt = System.currentTimeMillis()
             )
+            val newId = resellerDao.insertReseller(created)
+            created.copy(id = newId)
         }
 
-        if (existing == null) {
-            val newId = resellerDao.insertReseller(entity)
-            AuthResult.Success(entity.copy(id = newId))
-        } else {
-            AuthResult.Success(entity)
-        }
+        AuthResult.Success(savedReseller)
     } catch (e: Exception) {
         AuthResult.Error("Relay error ($baseUrl): ${e.javaClass.simpleName}: ${e.message}")
     }
@@ -587,6 +600,7 @@ suspend fun loginReseller(
                 fullName = trimmedName,
                 mobileNumber = normalizedNumber
             )
+            runCatching { relaySync.pushResellerToServer(updated) }
             AuthResult.Success(updated)
         } catch (_: SQLiteConstraintException) {
             AuthResult.Error("This mobile number is already registered to another account.")

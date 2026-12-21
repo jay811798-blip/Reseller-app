@@ -79,6 +79,7 @@ fun HotspotVoucherNavHost(
                 onLoginClick = { mobile, password ->
                     authViewModel.loginAdmin(mobile, password) {
                         dashboardViewModel.clearAdminFeedback()
+                        dashboardViewModel.hydrateAdminFromServer()
                         navController.navigate(AppRoutes.ADMIN_DASHBOARD) {
                             popUpTo(AppRoutes.ROLE_SELECTION) { inclusive = false }
                             launchSingleTop = true
@@ -221,6 +222,10 @@ fun HotspotVoucherNavHost(
                     authViewModel.logout()
                     dashboardViewModel.setActiveReseller(null)
                     navController.popBackStack(AppRoutes.ROLE_SELECTION, inclusive = false)
+                },
+                isSyncing = dashboardState.isSyncing,
+                onRefreshClick = {
+                    dashboardViewModel.hydrateAdminFromServer(showFeedback = true)
                 }
             )
         }
@@ -370,6 +375,9 @@ fun HotspotVoucherNavHost(
             LaunchedEffect(loggedInReseller?.id) {
                 dashboardViewModel.setActiveReseller(loggedInReseller?.id)
                 dashboardViewModel.loadSavedPrinterPrefs(context)
+                if (loggedInReseller != null) {
+                    dashboardViewModel.hydrateResellerFromServer(resellerOverride = loggedInReseller)
+                }
             }
 
             ResellerDashboardScreen(
@@ -438,6 +446,13 @@ fun HotspotVoucherNavHost(
                     authViewModel.logout()
                     dashboardViewModel.setActiveReseller(null)
                     navController.popBackStack(AppRoutes.ROLE_SELECTION, inclusive = false)
+                },
+                isSyncing = dashboardState.isSyncing,
+                onRefreshClick = {
+                    dashboardViewModel.hydrateResellerFromServer(
+                        resellerOverride = dashboardState.currentReseller ?: loggedInReseller,
+                        showFeedback = true
+                    )
                 }
             )
         }

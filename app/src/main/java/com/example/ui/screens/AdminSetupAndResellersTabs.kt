@@ -80,6 +80,7 @@ import com.example.data.local.entity.AdminSettingsEntity
 import com.example.data.local.entity.ResellerEntity
 import com.example.data.local.entity.VoucherOrderEntity
 import com.example.data.repository.MonthYearKey
+import com.example.data.repository.RelaySyncRepository
 import com.example.data.repository.VoucherRepository
 import com.example.ui.components.BannerType
 import com.example.ui.components.MobileNumberField
@@ -183,8 +184,12 @@ fun AdminSetupTab(
                     }
                 }
 
-                val qrFile = adminSettings.gcashQrImagePath?.let { File(it) }?.takeIf { it.exists() }
-                if (qrFile != null) {
+                val qrModel: Any? = remember(adminSettings.gcashQrImagePath) {
+                    val path = adminSettings.gcashQrImagePath
+                    if (RelaySyncRepository.isRemoteUrl(path)) path
+                    else path?.let { File(it) }?.takeIf { it.exists() }
+                }
+                if (qrModel != null) {
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
@@ -194,7 +199,7 @@ fun AdminSetupTab(
                             .padding(10.dp)
                     ) {
                         AsyncImage(
-                            model = qrFile,
+                            model = qrModel,
                             contentDescription = "Uploaded GCash QR code",
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
@@ -223,7 +228,7 @@ fun AdminSetupTab(
                         contentDescription = null
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(if (qrFile == null) "Upload GCash QR Code" else "Change GCash QR Code")
+                    Text(if (qrModel == null) "Upload GCash QR Code" else "Change GCash QR Code")
                 }
 
                 OutlinedTextField(

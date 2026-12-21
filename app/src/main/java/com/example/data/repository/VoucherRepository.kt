@@ -132,7 +132,8 @@ private fun resolveVoucherConfig(
 }
 class VoucherRepository(
     private val database: AppDatabase,
-    private val mikrotikClient: MikrotikClient = OkHttpMikrotikClient()
+    private val mikrotikClient: MikrotikClient = OkHttpMikrotikClient(),
+    relayBaseUrlOverride: String = ""
 ) {
     private val adminSettingsDao = database.adminSettingsDao()
     private val ticketPromoDao = database.ticketPromoDao()
@@ -140,8 +141,14 @@ class VoucherRepository(
     private val voucherOrderDao = database.voucherOrderDao()
     private val barangayDao = database.barangayDao()
     private val activationCodeDao = database.activationCodeDao()
+    private val relaySync = RelaySyncRepository(database, relayBaseUrlOverride)
     private val seedMutex = Mutex()
     private val secureRandom = SecureRandom()
+
+    suspend fun hydrateForAdmin(): RelaySyncSummary = relaySync.hydrateForAdmin()
+
+    suspend fun hydrateForReseller(reseller: ResellerEntity): Pair<ResellerEntity, RelaySyncSummary> =
+        relaySync.hydrateForReseller(reseller)
 
     val adminSettingsFlow: Flow<AdminSettingsEntity?> = adminSettingsDao.observeSettings()
     val allPromosFlow: Flow<List<TicketPromoEntity>> = ticketPromoDao.observeAllPromos()
@@ -976,7 +983,8 @@ private fun syncBarangayToRelay(
             updatedAt = System.currentTimeMillis()
         )
         adminSettingsDao.upsertSettings(updated)
-        AuthResult.Success(updated)
+        val synced = runCatching { relaySync.pushGcashSettingsToServer(updated) }.getOrDefault(updated)
+        AuthResult.Success(synced)
     }
 
     suspend fun saveGcashQrOnly(qrImagePath: String): AuthResult<AdminSettingsEntity> =
@@ -990,7 +998,8 @@ private fun syncBarangayToRelay(
                 updatedAt = System.currentTimeMillis()
             )
             adminSettingsDao.upsertSettings(updated)
-            AuthResult.Success(updated)
+            val synced = runCatching { relaySync.pushGcashSettingsToServer(updated) }.getOrDefault(updated)
+            AuthResult.Success(synced)
         }
 
     suspend fun saveMikrotikSettings(
@@ -1085,11 +1094,25 @@ private fun syncBarangayToRelay(
             ticketPromoDao.updatePromo(entity)
             promoId
         }
-        AuthResult.Success(entity.copy(id = savedId))
+        val saved = entity.copy(id = savedId)
+        saved.barangayId?.let { bId ->
+            runCatching {
+                val br = barangayDao.getBarangayById(bId) ?: return@runCatching
+                relaySync.pushBarangayAndPromosToServer(br, ticketPromoDao.getPromosForBarangay(bId))
+            }
+        }
+        AuthResult.Success(saved)
     }
 
     suspend fun deletePromo(promoId: Long): AuthResult<Unit> = withContext(Dispatchers.IO) {
+        val existing = ticketPromoDao.getById(promoId)
         ticketPromoDao.deletePromoById(promoId)
+        existing?.barangayId?.let { bId ->
+            runCatching {
+                val br = barangayDao.getBarangayById(bId) ?: return@runCatching
+                relaySync.pushBarangayAndPromosToServer(br, ticketPromoDao.getPromosForBarangay(bId))
+            }
+        }
         AuthResult.Success(Unit)
     }
 
@@ -1103,6 +1126,9 @@ private fun syncBarangayToRelay(
         val updated = resellerDao.updateCommissionRate(resellerId, roundCurrency(commissionRate))
         if (updated == 0) {
             return@withContext AuthResult.Error("Reseller account not found.")
+        }
+        resellerDao.getById(resellerId)?.let { reseller ->
+            runCatching { relaySync.pushResellerToServer(reseller) }
         }
         AuthResult.Success(Unit)
     }
@@ -1165,7 +1191,11 @@ private fun syncBarangayToRelay(
             ?.ifBlank { AdminSettingsEntity.DEFAULT_HOTSPOT_HEADER }
             ?: AdminSettingsEntity.DEFAULT_HOTSPOT_HEADER
 
-        database.withTransaction {
+        val uploadedProofUrl = runCatching { relaySync.uploadImageIfLocal(trimmedReceiptPath) }
+            .getOrDefault(trimmedReceiptPath)
+            ?: trimmedReceiptPath
+
+        val createdOrder = database.withTransaction {
             val reseller = resellerDao.getById(resellerId)
                 ?: return@withTransaction AuthResult.Error("Reseller account not found.")
 
@@ -1237,7 +1267,7 @@ private fun syncBarangayToRelay(
                 discountAmount = combinedPricing.discountAmount,
                 netAmountToPay = combinedPricing.netAmountToPay,
                 gcashRefNumber = trimmedRef,
-                receiptImagePath = trimmedReceiptPath,
+                receiptImagePath = uploadedProofUrl,
                 status = VoucherOrderEntity.STATUS_PENDING,
                 generatedCodes = "",
                 mikrotikComment = "",
@@ -1247,6 +1277,13 @@ private fun syncBarangayToRelay(
             )
             val id = voucherOrderDao.insertOrder(order)
             AuthResult.Success(order.copy(id = id))
+        }
+        if (createdOrder is AuthResult.Success) {
+            val synced = runCatching { relaySync.pushOrderToServer(createdOrder.data) }
+                .getOrDefault(createdOrder.data)
+            AuthResult.Success(synced)
+        } else {
+            createdOrder
         }
     }
 
@@ -1420,14 +1457,18 @@ private fun syncBarangayToRelay(
     suspend fun rejectOrder(orderId: Long, reason: String? = null): AuthResult<Unit> =
         withContext(Dispatchers.IO) {
             val cleanReason = reason?.trim()?.takeIf { it.isNotEmpty() } ?: "Rejected by Admin"
+            val now = System.currentTimeMillis()
             val updated = voucherOrderDao.rejectOrderIfPending(
                 orderId = orderId,
                 newStatus = VoucherOrderEntity.STATUS_REJECTED,
                 reason = cleanReason,
-                rejectedAt = System.currentTimeMillis()
+                rejectedAt = now
             )
             if (updated == 0) {
                 return@withContext AuthResult.Error("Order not found or already processed.")
+            }
+            voucherOrderDao.getOrderById(orderId)?.let { rejected ->
+                runCatching { relaySync.pushOrderRejectionToServer(rejected) }
             }
             AuthResult.Success(Unit)
         }
@@ -1446,7 +1487,7 @@ private fun syncBarangayToRelay(
         } else {
             ""
         }
-        return database.withTransaction {
+        val result = database.withTransaction {
             val updatedRows = voucherOrderDao.approveOrderIfPending(
                 orderId = order.id,
                 newStatus = VoucherOrderEntity.STATUS_APPROVED,
@@ -1471,6 +1512,10 @@ private fun syncBarangayToRelay(
                 )
             )
         }
+        if (result is AuthResult.Success) {
+            runCatching { relaySync.pushOrderApprovalToServer(result.data) }
+        }
+        return result
     }
 
     private fun generateUniqueVoucherCodes(

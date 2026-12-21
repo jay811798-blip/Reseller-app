@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Update
 import com.example.data.local.entity.VoucherOrderEntity
 import kotlinx.coroutines.flow.Flow
 
@@ -86,4 +87,19 @@ interface VoucherOrderDao {
         """
     )
     suspend fun repairPromoMojibake(): Int
+
+    @Query("SELECT * FROM voucher_orders ORDER BY createdAt DESC")
+    suspend fun getAllOrders(): List<VoucherOrderEntity>
+
+    @Query("SELECT * FROM voucher_orders WHERE resellerId = :resellerId ORDER BY createdAt DESC")
+    suspend fun getOrdersForReseller(resellerId: Long): List<VoucherOrderEntity>
+
+    @Query("SELECT * FROM voucher_orders WHERE remoteId = :remoteId LIMIT 1")
+    suspend fun findByRemoteId(remoteId: String): VoucherOrderEntity?
+
+    @Update
+    suspend fun updateOrder(order: VoucherOrderEntity): Int
+
+    @Query("UPDATE voucher_orders SET remoteId = :remoteId, receiptImagePath = :receiptImagePath WHERE id = :orderId")
+    suspend fun updateRemoteSync(orderId: Long, remoteId: String, receiptImagePath: String?): Int
 }

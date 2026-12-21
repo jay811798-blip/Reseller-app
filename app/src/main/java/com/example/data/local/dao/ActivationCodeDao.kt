@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Update
 import com.example.data.local.entity.ActivationCodeEntity
 import kotlinx.coroutines.flow.Flow
 
@@ -42,4 +43,13 @@ interface ActivationCodeDao {
         mobileNumber: String,
         usedAt: Long
     ): Int
+
+    @Query("SELECT * FROM activation_codes ORDER BY isUsed ASC, createdAt DESC")
+    suspend fun getAllCodes(): List<ActivationCodeEntity>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIgnoreAll(codes: List<ActivationCodeEntity>)
+
+    @Update
+    suspend fun updateCode(code: ActivationCodeEntity): Int
 }

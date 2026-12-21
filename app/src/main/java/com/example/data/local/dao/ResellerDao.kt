@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Update
 import com.example.data.local.entity.ResellerEntity
 import kotlinx.coroutines.flow.Flow
 
@@ -61,4 +62,10 @@ interface ResellerDao {
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertAll(resellers: List<ResellerEntity>): List<Long>
+
+    @Query("SELECT * FROM resellers ORDER BY fullName ASC")
+    suspend fun getAllResellers(): List<ResellerEntity>
+
+    @Update
+    suspend fun updateReseller(reseller: ResellerEntity): Int
 }

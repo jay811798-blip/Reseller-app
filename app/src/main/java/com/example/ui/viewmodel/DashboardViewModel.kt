@@ -52,7 +52,8 @@ data class DashboardUiState(
     val selectedPrinterName: String? = null,
     val selectedPrinterAddress: String? = null,
     val thermalPaperWidth: ThermalPaperWidth = ThermalPaperWidth.MM_58,
-    val isPrintingThermal: Boolean = false
+    val isPrintingThermal: Boolean = false,
+    val isSyncing: Boolean = false
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -142,6 +143,81 @@ class DashboardViewModel(
                 resellerFeedbackMessage = null,
                 resellerFeedbackIsError = false,
                 pendingReceiptImagePath = null
+            )
+        }
+    }
+
+    fun hydrateAdminFromServer(showFeedback: Boolean = false) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncing = true) }
+            val result = runCatching { repository.hydrateForAdmin() }
+            result.fold(
+                onSuccess = { summary ->
+                    _uiState.update { state ->
+                        state.copy(
+                            isSyncing = false,
+                            adminFeedbackMessage = if (showFeedback) {
+                                if (summary.reachedServer) {
+                                    "Synced ${summary.barangaysSynced} barangays, ${summary.resellersSynced} resellers, ${summary.ordersSynced} orders."
+                                } else {
+                                    "Offline — showing cached local data."
+                                }
+                            } else state.adminFeedbackMessage,
+                            adminFeedbackIsError = if (showFeedback) !summary.reachedServer else state.adminFeedbackIsError
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update { state ->
+                        state.copy(
+                            isSyncing = false,
+                            adminFeedbackMessage = if (showFeedback) {
+                                err.message ?: "Failed to sync from relay server."
+                            } else state.adminFeedbackMessage,
+                            adminFeedbackIsError = if (showFeedback) true else state.adminFeedbackIsError
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun hydrateResellerFromServer(
+        resellerOverride: ResellerEntity? = null,
+        showFeedback: Boolean = false
+    ) {
+        val target = resellerOverride ?: _uiState.value.currentReseller ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncing = true) }
+            val result = runCatching { repository.hydrateForReseller(target) }
+            result.fold(
+                onSuccess = { (refreshed, summary) ->
+                    _uiState.update { state ->
+                        state.copy(
+                            isSyncing = false,
+                            currentReseller = refreshed,
+                            resellerFeedbackMessage = if (showFeedback) {
+                                if (summary.reachedServer) {
+                                    "Restored ${summary.ordersSynced} orders and latest promo rates."
+                                } else {
+                                    "Offline — showing cached local data."
+                                }
+                            } else state.resellerFeedbackMessage,
+                            resellerFeedbackIsError = if (showFeedback) !summary.reachedServer else state.resellerFeedbackIsError
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update { state ->
+                        state.copy(
+                            isSyncing = false,
+                            resellerFeedbackMessage = if (showFeedback) {
+                                err.message ?: "Failed to refresh from relay server."
+                            } else state.resellerFeedbackMessage,
+                            resellerFeedbackIsError = if (showFeedback) true else state.resellerFeedbackIsError
+                        )
+                    }
+                }
             )
         }
     }

@@ -22,6 +22,9 @@ interface BarangayDao {
     @Query("SELECT * FROM barangays ORDER BY name ASC")
     suspend fun getAllBarangays(): List<BarangayEntity>
 
+    @Query("SELECT * FROM barangays WHERE LOWER(TRIM(name)) = LOWER(TRIM(:name)) LIMIT 1")
+    suspend fun findByName(name: String): BarangayEntity?
+
     @Query("SELECT COUNT(*) FROM barangays")
     suspend fun getCount(): Int
 

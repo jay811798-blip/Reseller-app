@@ -1,0 +1,924 @@
+package com.example.data.repository
+
+import android.util.Base64
+import android.webkit.MimeTypeMap
+import com.example.BuildConfig
+import com.example.data.local.AppDatabase
+import com.example.data.local.entity.ActivationCodeEntity
+import com.example.data.local.entity.AdminSettingsEntity
+import com.example.data.local.entity.BarangayEntity
+import com.example.data.local.entity.OrderLineItem
+import com.example.data.local.entity.ResellerEntity
+import com.example.data.local.entity.TicketPromoEntity
+import com.example.data.local.entity.VoucherOrderEntity
+import com.example.util.StorageHelper
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+data class RelaySyncSummary(
+    val barangaysSynced: Int = 0,
+    val promosSynced: Int = 0,
+    val resellersSynced: Int = 0,
+    val ordersSynced: Int = 0,
+    val codesSynced: Int = 0,
+    val settingsSynced: Boolean = false,
+    val reachedServer: Boolean = false
+)
+
+class RelaySyncRepository(
+    private val database: AppDatabase,
+    relayBaseUrl: String = ""
+) {
+    private val barangayDao = database.barangayDao()
+    private val ticketPromoDao = database.ticketPromoDao()
+    private val resellerDao = database.resellerDao()
+    private val voucherOrderDao = database.voucherOrderDao()
+    private val adminSettingsDao = database.adminSettingsDao()
+    private val activationCodeDao = database.activationCodeDao()
+    private val syncMutex = Mutex()
+
+    private val baseUrl: String = resolveBaseUrl(relayBaseUrl)
+    private val apiKey: String = runCatching { BuildConfig.MIKROTIK_RELAY_API_KEY }
+        .getOrDefault("")
+        .trim()
+        .takeUnless { it.startsWith("YOUR_", ignoreCase = true) }
+        .orEmpty()
+
+    suspend fun hydrateForAdmin(): RelaySyncSummary = withContext(Dispatchers.IO) {
+        syncMutex.withLock {
+            var reached = false
+            val settingsOk = hydrateSettings()
+            if (settingsOk) reached = true
+
+            val (barangayCount, promoCount, brReached) = hydrateBarangaysAndPromos()
+            if (brReached) reached = true
+
+            val (resellerCount, resReached) = hydrateResellers()
+            if (resReached) reached = true
+
+            val (codeCount, codeReached) = hydrateActivationCodes()
+            if (codeReached) reached = true
+
+            val (orderCount, orderReached) = hydrateAllOrdersForAdmin()
+            if (orderReached) reached = true
+
+            ticketPromoDao.repairPromoMojibake()
+            voucherOrderDao.repairPromoMojibake()
+
+            RelaySyncSummary(
+                barangaysSynced = barangayCount,
+                promosSynced = promoCount,
+                resellersSynced = resellerCount,
+                ordersSynced = orderCount,
+                codesSynced = codeCount,
+                settingsSynced = settingsOk,
+                reachedServer = reached
+            )
+        }
+    }
+
+    suspend fun hydrateForReseller(reseller: ResellerEntity): Pair<ResellerEntity, RelaySyncSummary> =
+        withContext(Dispatchers.IO) {
+            syncMutex.withLock {
+                var reached = false
+                val settingsOk = hydrateSettings()
+                if (settingsOk) reached = true
+
+                val (barangayCount, promoCount, brReached) = hydrateBarangaysAndPromos()
+                if (brReached) reached = true
+
+                val (resellerCount, resReached) = hydrateResellers()
+                if (resReached) reached = true
+
+                val refreshed = resellerDao.findByMobileNumber(reseller.mobileNumber) ?: reseller
+                val (orderCount, orderReached) = hydrateOrdersForReseller(
+                    mobile = refreshed.mobileNumber,
+                    localReseller = refreshed
+                )
+                if (orderReached) reached = true
+
+                ticketPromoDao.repairPromoMojibake()
+                voucherOrderDao.repairPromoMojibake()
+
+                val summary = RelaySyncSummary(
+                    barangaysSynced = barangayCount,
+                    promosSynced = promoCount,
+                    resellersSynced = resellerCount,
+                    ordersSynced = orderCount,
+                    settingsSynced = settingsOk,
+                    reachedServer = reached
+                )
+                refreshed to summary
+            }
+        }
+
+    suspend fun uploadImageIfLocal(pathOrUrl: String?): String? = withContext(Dispatchers.IO) {
+        val clean = pathOrUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return@withContext null
+        if (clean.startsWith("http://", ignoreCase = true) || clean.startsWith("https://", ignoreCase = true)) {
+            return@withContext clean
+        }
+        if (clean.startsWith("/uploads/", ignoreCase = true) || clean.startsWith("/proofs/", ignoreCase = true)) {
+            return@withContext "$baseUrl$clean"
+        }
+        val file = StorageHelper.safeExistingFile(clean) ?: return@withContext clean
+        val dataUrl = encodeFileToDataUrl(file) ?: return@withContext clean
+
+        val payload = JSONObject().put("dataUrl", dataUrl)
+        val resp = httpRequest("POST", "/api/upload-proof", payload, readTimeoutMs = 20_000) ?: return@withContext clean
+        if (resp.first !in 200..299 || resp.second.isBlank()) return@withContext clean
+
+        runCatching {
+            val json = JSONObject(resp.second)
+            if (!json.optBoolean("ok", false)) return@withContext clean
+            val url = json.optString("url").ifBlank { json.optString("proofUrl") }
+            resolveImageUrl(url, baseUrl) ?: clean
+        }.getOrDefault(clean)
+    }
+
+    suspend fun pushOrderToServer(order: VoucherOrderEntity): VoucherOrderEntity =
+        withContext(Dispatchers.IO) {
+            val uploadedProof = uploadImageIfLocal(order.receiptImagePath)
+            val effectiveOrder = if (uploadedProof != null && uploadedProof != order.receiptImagePath) {
+                order.copy(receiptImagePath = uploadedProof)
+            } else {
+                order
+            }
+            val payload = orderToJson(effectiveOrder)
+            val resp = httpRequest("POST", "/api/tickets", payload)
+            if (resp != null && resp.first in 200..299 && resp.second.isNotBlank()) {
+                val remoteId = runCatching {
+                    val json = JSONObject(resp.second)
+                    val ticket = json.optJSONObject("ticket") ?: json
+                    ticket.optString("id")
+                        .ifBlank { ticket.optString("remoteId") }
+                        .ifBlank { ticket.optString("_id") }
+                }.getOrDefault("")
+                if (remoteId.isNotBlank() || uploadedProof != order.receiptImagePath) {
+                    val finalRemoteId = remoteId.ifBlank { order.remoteId }
+                    voucherOrderDao.updateRemoteSync(order.id, finalRemoteId, uploadedProof)
+                    return@withContext effectiveOrder.copy(remoteId = finalRemoteId)
+                }
+            } else if (uploadedProof != order.receiptImagePath) {
+                voucherOrderDao.updateRemoteSync(order.id, order.remoteId, uploadedProof)
+            }
+            effectiveOrder
+        }
+
+    suspend fun pushOrderApprovalToServer(order: VoucherOrderEntity) = withContext(Dispatchers.IO) {
+        val synced = if (order.remoteId.isBlank()) pushOrderToServer(order) else order
+        val targetId = synced.remoteId.ifBlank { return@withContext }
+        val arr = JSONArray()
+        synced.codesList().forEach { arr.put(it) }
+        val payload = JSONObject()
+            .put("vouchers", arr)
+            .put("generatedCodes", synced.generatedCodes)
+            .put("batchItemsJson", synced.batchItemsJson)
+            .put("mikrotikComment", synced.mikrotikComment)
+            .put("hotspotHeaderName", synced.hotspotHeaderName)
+            .put("approvedAt", synced.approvedAt ?: System.currentTimeMillis())
+            .put("proofUrl", resolveImageUrl(synced.receiptImagePath, baseUrl).orEmpty())
+            .put("approvedBy", "admin")
+        val encoded = URLEncoder.encode(targetId, "UTF-8")
+        httpRequest("POST", "/api/tickets/$encoded/approve", payload)
+    }
+
+    suspend fun pushOrderRejectionToServer(order: VoucherOrderEntity) = withContext(Dispatchers.IO) {
+        val targetId = order.remoteId.ifBlank {
+            pushOrderToServer(order).remoteId
+        }
+        if (targetId.isBlank()) return@withContext
+        val payload = JSONObject()
+            .put("reason", order.rejectionReason.orEmpty())
+            .put("rejectedAt", order.rejectedAt ?: System.currentTimeMillis())
+        val encoded = URLEncoder.encode(targetId, "UTF-8")
+        httpRequest("POST", "/api/tickets/$encoded/reject", payload)
+    }
+
+    suspend fun pushGcashSettingsToServer(settings: AdminSettingsEntity): AdminSettingsEntity =
+        withContext(Dispatchers.IO) {
+            val uploadedQr = uploadImageIfLocal(settings.gcashQrImagePath)
+            val updated = if (uploadedQr != settings.gcashQrImagePath) {
+                settings.copy(gcashQrImagePath = uploadedQr).also {
+                    adminSettingsDao.upsertSettings(it)
+                }
+            } else {
+                settings
+            }
+            val payload = JSONObject()
+                .put("gcashAccountName", updated.gcashAccountName)
+                .put("gcashNumber", updated.gcashNumber)
+                .put("gcashQrImageUrl", resolveImageUrl(updated.gcashQrImagePath, baseUrl).orEmpty())
+                .put("hotspotHeaderName", updated.hotspotHeaderName)
+                .put("hotspotServer", updated.hotspotServer)
+                .put("voucherCodeLength", updated.voucherCodeLength)
+                .put("voucherCodeCharset", updated.voucherCodeCharset)
+                .put("updatedAt", updated.updatedAt)
+            httpRequest("POST", "/api/settings", payload)
+            updated
+        }
+
+    suspend fun pushBarangayAndPromosToServer(
+        barangay: BarangayEntity,
+        promos: List<TicketPromoEntity>
+    ) = withContext(Dispatchers.IO) {
+        val promosArray = JSONArray()
+        promos.forEach { p ->
+            promosArray.put(
+                JSONObject()
+                    .put("title", VoucherOrderEntity.normalizePesoText(p.title))
+                    .put("price", p.price)
+                    .put("mikrotikProfile", p.mikrotikProfile)
+                    .put("isActive", p.isActive)
+            )
+        }
+        val payload = JSONObject()
+            .put("id", barangay.name.trim().lowercase(Locale.US))
+            .put("name", barangay.name.trim())
+            .put("originLabel", barangay.originLabel)
+            .put("remoteHostPort", barangay.remoteHostPort)
+            .put("apiMode", barangay.apiMode)
+            .put("apiUsername", barangay.apiUsername)
+            .apply { if (barangay.apiPassword.isNotBlank()) put("apiPassword", barangay.apiPassword) }
+            .put("hotspotServer", barangay.hotspotServer)
+            .put("hotspotHeaderName", barangay.hotspotHeaderName)
+            .put("voucherCodeLength", barangay.voucherCodeLength)
+            .put("voucherCodeCharset", barangay.voucherCodeCharset)
+            .put("promos", promosArray)
+        httpRequest("POST", "/api/config/sync", payload)
+        httpRequest("POST", "/api/barangays", payload)
+    }
+
+    suspend fun pushResellerToServer(reseller: ResellerEntity) = withContext(Dispatchers.IO) {
+        val payload = JSONObject()
+            .put("fullName", reseller.fullName)
+            .put("name", reseller.fullName)
+            .put("mobile", reseller.mobileNumber)
+            .put("commissionRate", reseller.commissionRate)
+            .put("barangay", reseller.originBarangay)
+            .put("barangayId", reseller.barangayId ?: JSONObject.NULL)
+            .put("createdAt", reseller.createdAt)
+            .put("active", true)
+        httpRequest("POST", "/api/resellers/sync", payload)
+    }
+
+    suspend fun pushActivationCodesToServer(codes: List<ActivationCodeEntity>) =
+        withContext(Dispatchers.IO) {
+            if (codes.isEmpty()) return@withContext
+            val arr = JSONArray()
+            codes.forEach { c ->
+                arr.put(
+                    JSONObject()
+                        .put("code", c.code)
+                        .put("isUsed", c.isUsed)
+                        .put("presetCommissionRate", c.presetCommissionRate)
+                        .put("originBarangay", c.originBarangay)
+                        .put("createdBy", c.createdBy)
+                        .put("createdAt", c.createdAt)
+                        .put("usedByResellerName", c.usedByResellerName ?: JSONObject.NULL)
+                        .put("usedByMobileNumber", c.usedByMobileNumber ?: JSONObject.NULL)
+                        .put("usedAt", c.usedAt ?: JSONObject.NULL)
+                )
+            }
+            httpRequest("POST", "/api/activation-codes/sync", JSONObject().put("codes", arr))
+        }
+
+    private suspend fun hydrateSettings(): Boolean {
+        val resp = httpRequest("GET", "/api/settings") ?: return false
+        if (resp.first !in 200..299 || resp.second.isBlank()) return false
+        return runCatching {
+            val json = JSONObject(resp.second)
+            if (!json.optBoolean("ok", true)) return@runCatching false
+            val s = json.optJSONObject("settings") ?: json
+            val existing = adminSettingsDao.getSettings() ?: AdminSettingsEntity(id = 1)
+            val remoteQr = s.optString("gcashQrImageUrl")
+                .ifBlank { s.optString("gcashQrImagePath") }
+                .ifBlank { s.optString("gcashQrUrl") }
+            val resolvedQr = resolveImageUrl(remoteQr, baseUrl) ?: existing.gcashQrImagePath
+            adminSettingsDao.upsertSettings(
+                existing.copy(
+                    id = 1,
+                    gcashAccountName = s.optString("gcashAccountName").ifBlank { existing.gcashAccountName },
+                    gcashNumber = s.optString("gcashNumber").ifBlank { existing.gcashNumber },
+                    gcashQrImagePath = resolvedQr,
+                    hotspotHeaderName = s.optString("hotspotHeaderName").ifBlank { existing.hotspotHeaderName },
+                    hotspotServer = s.optString("hotspotServer").ifBlank { existing.hotspotServer },
+                    voucherCodeLength = s.optInt("voucherCodeLength", existing.voucherCodeLength).coerceIn(4, 12),
+                    voucherCodeCharset = s.optString("voucherCodeCharset").ifBlank { existing.voucherCodeCharset },
+                    defaultPromosSeeded = true,
+                    sampleBarangaysSeeded = true,
+                    updatedAt = parseTimestamp(s.opt("updatedAt"), System.currentTimeMillis())
+                )
+            )
+            true
+        }.getOrDefault(false)
+    }
+
+    private suspend fun hydrateBarangaysAndPromos(): Triple<Int, Int, Boolean> {
+        val resp = httpRequest("GET", "/api/barangays") ?: return Triple(0, 0, false)
+        if (resp.first !in 200..299 || resp.second.isBlank()) return Triple(0, 0, false)
+        return runCatching {
+            val root = JSONObject(resp.second)
+            if (!root.optBoolean("ok", true)) return@runCatching Triple(0, 0, false)
+            val arr = root.optJSONArray("barangays") ?: return@runCatching Triple(0, 0, true)
+            var barangayCount = 0
+            var promoCount = 0
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val name = item.optString("name").trim()
+                if (name.isEmpty()) continue
+                val local = barangayDao.findByName(name)
+                val remotePass = item.optString("apiPassword", "")
+                val finalPass = remotePass.ifBlank { local?.apiPassword.orEmpty() }
+                val originLabel = item.optString("originLabel").ifBlank { local?.originLabel ?: name }
+                val entity = BarangayEntity(
+                    id = local?.id ?: 0L,
+                    name = name,
+                    originLabel = originLabel,
+                    remoteHostPort = item.optString("remoteHostPort", local?.remoteHostPort.orEmpty()),
+                    apiMode = item.optString("apiMode", local?.apiMode ?: BarangayEntity.API_MODE_ROUTEROS_8728),
+                    apiUsername = item.optString("apiUsername", local?.apiUsername.orEmpty()),
+                    apiPassword = finalPass,
+                    hotspotServer = item.optString("hotspotServer").ifBlank { local?.hotspotServer ?: "Vendo-Hotspot" },
+                    hotspotHeaderName = item.optString("hotspotHeaderName").ifBlank { local?.hotspotHeaderName ?: "R_WIFI" },
+                    voucherCodeLength = item.optInt("voucherCodeLength", local?.voucherCodeLength ?: 6).coerceIn(4, 12),
+                    voucherCodeCharset = item.optString("voucherCodeCharset").ifBlank {
+                        local?.voucherCodeCharset ?: AdminSettingsEntity.CHARSET_UPPER_ALPHANUMERIC
+                    },
+                    connectionStatus = local?.connectionStatus ?: BarangayEntity.STATUS_UNTESTED,
+                    lastConnectionMessage = local?.lastConnectionMessage.orEmpty(),
+                    lastTestedAt = local?.lastTestedAt,
+                    createdAt = local?.createdAt ?: System.currentTimeMillis()
+                )
+                val barangayId = if (local != null) {
+                    barangayDao.updateBarangay(entity.copy(id = local.id))
+                    local.id
+                } else {
+                    barangayDao.insertBarangay(entity.copy(id = 0L))
+                }
+                barangayCount++
+
+                val promosArr = item.optJSONArray("promos")
+                if (promosArr != null) {
+                    val existingPromos = ticketPromoDao.getPromosForBarangay(barangayId)
+                    for (j in 0 until promosArr.length()) {
+                        val p = promosArr.optJSONObject(j) ?: continue
+                        val rawTitle = p.optString("title").trim()
+                        val title = VoucherOrderEntity.normalizePesoText(rawTitle)
+                        val price = p.optDouble("price", 0.0)
+                        val profile = p.optString("mikrotikProfile")
+                            .ifBlank { p.optString("profile") }
+                            .trim()
+                        if (title.isEmpty() || price <= 0.0 || profile.isEmpty()) continue
+                        val isActive = p.optBoolean("isActive", true)
+                        val match = existingPromos.firstOrNull {
+                            it.mikrotikProfile.equals(profile, ignoreCase = true) ||
+                                (it.title.equals(title, ignoreCase = true) && it.price == price)
+                        }
+                        if (match != null) {
+                            ticketPromoDao.updatePromo(
+                                match.copy(
+                                    title = title,
+                                    price = price,
+                                    mikrotikProfile = profile,
+                                    isActive = isActive
+                                )
+                            )
+                        } else {
+                            ticketPromoDao.insertPromo(
+                                TicketPromoEntity(
+                                    barangayId = barangayId,
+                                    title = title,
+                                    price = price,
+                                    mikrotikProfile = profile,
+                                    isActive = isActive
+                                )
+                            )
+                        }
+                        promoCount++
+                    }
+                }
+            }
+            Triple(barangayCount, promoCount, true)
+        }.getOrDefault(Triple(0, 0, false))
+    }
+
+    private suspend fun hydrateResellers(): Pair<Int, Boolean> {
+        val resp = httpRequest("GET", "/api/resellers") ?: return 0 to false
+        if (resp.first !in 200..299 || resp.second.isBlank()) return 0 to false
+        return runCatching {
+            val root = JSONObject(resp.second)
+            if (!root.optBoolean("ok", true)) return@runCatching 0 to false
+            val arr = root.optJSONArray("resellers") ?: return@runCatching 0 to true
+            var count = 0
+            for (i in 0 until arr.length()) {
+                val r = arr.optJSONObject(i) ?: continue
+                val mobile = r.optString("mobile").ifBlank { r.optString("mobileNumber") }.trim()
+                if (mobile.isEmpty()) continue
+                val name = r.optString("fullName")
+                    .ifBlank { r.optString("name") }
+                    .ifBlank { mobile }
+                    .trim()
+                val barangayName = r.optString("barangay")
+                    .ifBlank { r.optString("originBarangay") }
+                    .trim()
+                val barangay = if (barangayName.isNotBlank()) barangayDao.findByName(barangayName) else null
+                val existing = resellerDao.findByMobileNumber(mobile)
+                val remoteCommission = if (r.has("commissionRate") && !r.isNull("commissionRate")) {
+                    r.optDouble("commissionRate", existing?.commissionRate ?: 0.0)
+                } else {
+                    existing?.commissionRate ?: 0.0
+                }
+                val remoteHash = r.optString("passwordHash").ifBlank { existing?.passwordHash.orEmpty() }
+                if (existing != null) {
+                    resellerDao.updateReseller(
+                        existing.copy(
+                            fullName = name,
+                            passwordHash = remoteHash,
+                            commissionRate = remoteCommission,
+                            barangayId = barangay?.id ?: existing.barangayId,
+                            originBarangay = barangay?.originLabel ?: barangayName.ifBlank { existing.originBarangay }
+                        )
+                    )
+                } else {
+                    resellerDao.insertReseller(
+                        ResellerEntity(
+                            fullName = name,
+                            mobileNumber = mobile,
+                            passwordHash = remoteHash,
+                            commissionRate = remoteCommission,
+                            barangayId = barangay?.id,
+                            originBarangay = barangay?.originLabel ?: barangayName,
+                            createdAt = parseTimestamp(r.opt("createdAt"), System.currentTimeMillis())
+                        )
+                    )
+                }
+                count++
+            }
+            count to true
+        }.getOrDefault(0 to false)
+    }
+
+    private suspend fun hydrateActivationCodes(): Pair<Int, Boolean> {
+        val resp = httpRequest("GET", "/api/activation-codes") ?: return 0 to false
+        if (resp.first !in 200..299 || resp.second.isBlank()) return 0 to false
+        return runCatching {
+            val root = JSONObject(resp.second)
+            if (!root.optBoolean("ok", true)) return@runCatching 0 to false
+            val arr = root.optJSONArray("codes") ?: return@runCatching 0 to true
+            var count = 0
+            for (i in 0 until arr.length()) {
+                val c = arr.optJSONObject(i) ?: continue
+                val code = c.optString("code").trim().uppercase(Locale.US)
+                if (code.isEmpty()) continue
+                val origin = c.optString("originBarangay").ifBlank { c.optString("barangay") }.trim()
+                val barangay = if (origin.isNotBlank()) barangayDao.findByName(origin) else null
+                val existing = activationCodeDao.findByCode(code)
+                val isUsed = c.optBoolean("isUsed", existing?.isUsed ?: false)
+                val entity = ActivationCodeEntity(
+                    id = existing?.id ?: 0L,
+                    code = code,
+                    isUsed = isUsed,
+                    presetCommissionRate = c.optDouble("presetCommissionRate", existing?.presetCommissionRate ?: 0.0),
+                    barangayId = barangay?.id ?: existing?.barangayId,
+                    originBarangay = barangay?.originLabel ?: origin.ifBlank { existing?.originBarangay.orEmpty() },
+                    createdBy = c.optString("createdBy").ifBlank { existing?.createdBy ?: "Admin" },
+                    createdAt = parseTimestamp(c.opt("createdAt"), existing?.createdAt ?: System.currentTimeMillis()),
+                    usedByResellerId = existing?.usedByResellerId,
+                    usedByResellerName = c.optString("usedByResellerName").ifBlank { existing?.usedByResellerName },
+                    usedByMobileNumber = c.optString("usedByMobileNumber").ifBlank { existing?.usedByMobileNumber },
+                    usedAt = if (c.has("usedAt") && !c.isNull("usedAt")) parseTimestamp(c.opt("usedAt"), 0L).takeIf { it > 0L } else existing?.usedAt
+                )
+                if (existing != null) {
+                    activationCodeDao.updateCode(entity)
+                } else {
+                    activationCodeDao.insertIgnoreAll(listOf(entity.copy(id = 0L)))
+                }
+                count++
+            }
+            count to true
+        }.getOrDefault(0 to false)
+    }
+
+    private suspend fun hydrateAllOrdersForAdmin(): Pair<Int, Boolean> {
+        val resp = httpRequest("GET", "/api/tickets")
+        if (resp != null && resp.first in 200..299 && resp.second.isNotBlank()) {
+            val parsed = parseAndUpsertTicketsResponse(resp.second, fallbackReseller = null)
+            if (parsed.second) return parsed
+        }
+        // Fallback if relay requires ?mobile= query parameter
+        var total = 0
+        var anyReached = false
+        val resellers = resellerDao.getAllResellers()
+        for (reseller in resellers) {
+            val (c, ok) = hydrateOrdersForReseller(reseller.mobileNumber, reseller)
+            if (ok) anyReached = true
+            total += c
+        }
+        return total to anyReached
+    }
+
+    private suspend fun hydrateOrdersForReseller(
+        mobile: String,
+        localReseller: ResellerEntity
+    ): Pair<Int, Boolean> {
+        val cleanMobile = mobile.filter { it.isDigit() }
+        if (cleanMobile.isEmpty()) return 0 to false
+        val encoded = URLEncoder.encode(cleanMobile, "UTF-8")
+        val resp = httpRequest("GET", "/api/tickets?mobile=$encoded") ?: return 0 to false
+        if (resp.first !in 200..299 || resp.second.isBlank()) return 0 to false
+        return parseAndUpsertTicketsResponse(resp.second, fallbackReseller = localReseller)
+    }
+
+    private suspend fun parseAndUpsertTicketsResponse(
+        body: String,
+        fallbackReseller: ResellerEntity?
+    ): Pair<Int, Boolean> {
+        return runCatching {
+            val root = JSONObject(body)
+            if (!root.optBoolean("ok", true)) return@runCatching 0 to false
+            val arr = root.optJSONArray("tickets") ?: return@runCatching 0 to true
+            val existingOrders = voucherOrderDao.getAllOrders()
+            var count = 0
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                upsertOrderFromServer(obj, fallbackReseller, existingOrders)
+                count++
+            }
+            count to true
+        }.getOrDefault(0 to false)
+    }
+
+    private suspend fun upsertOrderFromServer(
+        obj: JSONObject,
+        fallbackReseller: ResellerEntity?,
+        cachedOrders: List<VoucherOrderEntity>
+    ) {
+        val remoteId = obj.optString("id")
+            .ifBlank { obj.optString("remoteId") }
+            .ifBlank { obj.optString("_id") }
+            .trim()
+        val mobile = obj.optString("resellerMobileNumber")
+            .ifBlank { obj.optString("mobile") }
+            .ifBlank { fallbackReseller?.mobileNumber.orEmpty() }
+            .trim()
+        if (mobile.isEmpty()) return
+
+        var reseller = fallbackReseller?.takeIf { it.mobileNumber == mobile }
+            ?: resellerDao.findByMobileNumber(mobile)
+        val barangayName = obj.optString("originBarangay")
+            .ifBlank { obj.optString("barangay") }
+            .ifBlank { reseller?.originBarangay.orEmpty() }
+            .trim()
+        val barangay = if (barangayName.isNotBlank()) barangayDao.findByName(barangayName) else null
+        val resellerName = obj.optString("resellerName")
+            .ifBlank { obj.optString("name") }
+            .ifBlank { reseller?.fullName ?: mobile }
+            .trim()
+        if (reseller == null) {
+            val id = resellerDao.insertReseller(
+                ResellerEntity(
+                    fullName = resellerName,
+                    mobileNumber = mobile,
+                    passwordHash = "",
+                    commissionRate = obj.optDouble("commissionPercent", 0.0),
+                    barangayId = barangay?.id,
+                    originBarangay = barangay?.originLabel ?: barangayName,
+                    createdAt = System.currentTimeMillis()
+                )
+            )
+            reseller = resellerDao.getById(id) ?: return
+        }
+
+        val createdAt = parseTimestamp(obj.opt("createdAt"), System.currentTimeMillis())
+        val approvedAt = if (obj.has("approvedAt") && !obj.isNull("approvedAt")) {
+            parseTimestamp(obj.opt("approvedAt"), 0L).takeIf { it > 0L }
+        } else null
+        val rejectedAt = if (obj.has("rejectedAt") && !obj.isNull("rejectedAt")) {
+            parseTimestamp(obj.opt("rejectedAt"), 0L).takeIf { it > 0L }
+        } else null
+
+        val rawStatus = obj.optString("status", VoucherOrderEntity.STATUS_PENDING)
+            .trim()
+            .uppercase(Locale.US)
+        val status = when (rawStatus) {
+            "APPROVED", "COMPLETED", "PAID" -> VoucherOrderEntity.STATUS_APPROVED
+            "REJECTED", "CANCELLED", "DECLINED" -> VoucherOrderEntity.STATUS_REJECTED
+            else -> VoucherOrderEntity.STATUS_PENDING
+        }
+
+        val codes = extractCodes(obj)
+        val unitPrice = obj.optDouble("unitPrice", obj.optDouble("price", 0.0))
+        val quantity = obj.optInt("quantity", obj.optInt("qty", codes.size.coerceAtLeast(1)))
+        val totalPrice = obj.optDouble("totalPrice", obj.optDouble("grossTotal", unitPrice * quantity))
+        val commissionPercent = obj.optDouble("commissionPercent", reseller.commissionRate)
+        val discountAmount = obj.optDouble("discountAmount", totalPrice * (commissionPercent / 100.0))
+        val netAmountToPay = obj.optDouble("netAmountToPay", (totalPrice - discountAmount).coerceAtLeast(0.0))
+        val redeemedCount = obj.optInt("redeemedCount", extractUsedCount(obj))
+        val mikrotikComment = obj.optString("mikrotikComment").ifBlank { obj.optString("comment") }
+        val rawPromoTitle = obj.optString("promoTitle")
+            .ifBlank { obj.optString("promo") }
+            .ifBlank { obj.optString("title") }
+        val promoTitle = VoucherOrderEntity.normalizePesoText(rawPromoTitle).let { t ->
+            when {
+                t.contains("₱") -> t
+                unitPrice > 0.0 && t.isNotBlank() -> VoucherRepository.formatPromoLabel(unitPrice, t)
+                else -> t.ifBlank { "Ticket Promo" }
+            }
+        }
+        val rawProofUrl = obj.optString("receiptImagePath")
+            .ifBlank { obj.optString("receiptImageUrl") }
+            .ifBlank { obj.optString("proofUrl") }
+            .ifBlank { obj.optString("receiptUrl") }
+            .ifBlank { obj.optString("paymentProofUrl") }
+        val proofPath = resolveImageUrl(rawProofUrl, baseUrl)
+        val batchItemsJson = extractBatchItemsJson(obj)
+
+        val match = (if (remoteId.isNotBlank()) voucherOrderDao.findByRemoteId(remoteId) else null)
+            ?: cachedOrders.firstOrNull { local ->
+                (remoteId.isNotBlank() && local.remoteId == remoteId) ||
+                    (mikrotikComment.isNotBlank() && local.mikrotikComment == mikrotikComment) ||
+                    (local.resellerMobileNumber == mobile &&
+                        kotlin.math.abs(local.createdAt - createdAt) < 5_000L &&
+                        local.quantity == quantity &&
+                        kotlin.math.abs(local.totalPrice - totalPrice) < 0.01)
+            }
+
+        if (match != null) {
+            val mergedCodes = if (codes.isNotEmpty()) codes.joinToString("\n") else match.generatedCodes
+            val mergedBatchJson = batchItemsJson.ifBlank { match.batchItemsJson }
+            val mergedProof = proofPath ?: match.receiptImagePath
+            val mergedStatus = when {
+                match.status == VoucherOrderEntity.STATUS_APPROVED || status == VoucherOrderEntity.STATUS_APPROVED ->
+                    VoucherOrderEntity.STATUS_APPROVED
+                match.status == VoucherOrderEntity.STATUS_REJECTED || status == VoucherOrderEntity.STATUS_REJECTED ->
+                    VoucherOrderEntity.STATUS_REJECTED
+                else -> VoucherOrderEntity.STATUS_PENDING
+            }
+            voucherOrderDao.updateOrder(
+                match.copy(
+                    resellerId = reseller.id,
+                    resellerName = resellerName,
+                    resellerMobileNumber = mobile,
+                    barangayId = barangay?.id ?: match.barangayId,
+                    originBarangay = barangay?.originLabel ?: barangayName.ifBlank { match.originBarangay },
+                    promoTitle = promoTitle.ifBlank { match.promoTitle },
+                    mikrotikProfile = obj.optString("mikrotikProfile").ifBlank { match.mikrotikProfile },
+                    unitPrice = if (unitPrice > 0.0) unitPrice else match.unitPrice,
+                    quantity = if (quantity > 0) quantity else match.quantity,
+                    redeemedCount = maxOf(match.redeemedCount, redeemedCount),
+                    totalPrice = if (totalPrice > 0.0) totalPrice else match.totalPrice,
+                    commissionPercent = commissionPercent,
+                    discountAmount = discountAmount,
+                    netAmountToPay = netAmountToPay,
+                    gcashRefNumber = obj.optString("gcashRefNumber").ifBlank { match.gcashRefNumber },
+                    receiptImagePath = mergedProof,
+                    status = mergedStatus,
+                    generatedCodes = mergedCodes,
+                    mikrotikComment = mikrotikComment.ifBlank { match.mikrotikComment },
+                    hotspotHeaderName = obj.optString("hotspotHeaderName").ifBlank { match.hotspotHeaderName },
+                    rejectionReason = obj.optString("rejectionReason").ifBlank { match.rejectionReason },
+                    approvedAt = approvedAt ?: match.approvedAt,
+                    rejectedAt = rejectedAt ?: match.rejectedAt,
+                    batchItemsJson = mergedBatchJson,
+                    remoteId = remoteId.ifBlank { match.remoteId }
+                )
+            )
+        } else {
+            voucherOrderDao.insertOrder(
+                VoucherOrderEntity(
+                    resellerId = reseller.id,
+                    resellerName = resellerName,
+                    resellerMobileNumber = mobile,
+                    barangayId = barangay?.id ?: reseller.barangayId,
+                    originBarangay = barangay?.originLabel ?: barangayName,
+                    promoId = obj.optLong("promoId", 0L),
+                    promoTitle = promoTitle,
+                    mikrotikProfile = obj.optString("mikrotikProfile").ifBlank { obj.optString("profile") },
+                    unitPrice = unitPrice,
+                    quantity = quantity,
+                    redeemedCount = redeemedCount,
+                    totalPrice = totalPrice,
+                    commissionPercent = commissionPercent,
+                    discountAmount = discountAmount,
+                    netAmountToPay = netAmountToPay,
+                    gcashRefNumber = obj.optString("gcashRefNumber").ifBlank { obj.optString("refNumber") },
+                    receiptImagePath = proofPath,
+                    status = status,
+                    generatedCodes = codes.joinToString("\n"),
+                    mikrotikComment = mikrotikComment,
+                    hotspotHeaderName = obj.optString("hotspotHeaderName").ifBlank {
+                        barangay?.hotspotHeaderName ?: AdminSettingsEntity.DEFAULT_HOTSPOT_HEADER
+                    },
+                    rejectionReason = obj.optString("rejectionReason").takeIf { it.isNotBlank() },
+                    createdAt = createdAt,
+                    approvedAt = approvedAt,
+                    rejectedAt = rejectedAt,
+                    batchItemsJson = batchItemsJson,
+                    remoteId = remoteId
+                )
+            )
+        }
+    }
+
+    private fun orderToJson(order: VoucherOrderEntity): JSONObject {
+        val codesArr = JSONArray()
+        order.codesList().forEach { codesArr.put(it) }
+        return JSONObject()
+            .apply { if (order.remoteId.isNotBlank()) put("id", order.remoteId) }
+            .put("resellerName", order.resellerName)
+            .put("mobile", order.resellerMobileNumber)
+            .put("resellerMobileNumber", order.resellerMobileNumber)
+            .put("barangay", order.originBarangay)
+            .put("originBarangay", order.originBarangay)
+            .put("promoId", order.promoId)
+            .put("promoTitle", VoucherOrderEntity.normalizePesoText(order.promoTitle))
+            .put("mikrotikProfile", order.mikrotikProfile)
+            .put("unitPrice", order.unitPrice)
+            .put("quantity", order.quantity)
+            .put("redeemedCount", order.redeemedCount)
+            .put("totalPrice", order.totalPrice)
+            .put("commissionPercent", order.commissionPercent)
+            .put("discountAmount", order.discountAmount)
+            .put("netAmountToPay", order.netAmountToPay)
+            .put("gcashRefNumber", order.gcashRefNumber)
+            .put("proofUrl", resolveImageUrl(order.receiptImagePath, baseUrl).orEmpty())
+            .put("receiptImagePath", resolveImageUrl(order.receiptImagePath, baseUrl).orEmpty())
+            .put("status", order.status)
+            .put("vouchers", codesArr)
+            .put("generatedCodes", order.generatedCodes)
+            .put("mikrotikComment", order.mikrotikComment)
+            .put("hotspotHeaderName", order.hotspotHeaderName)
+            .put("rejectionReason", order.rejectionReason ?: JSONObject.NULL)
+            .put("createdAt", order.createdAt)
+            .put("approvedAt", order.approvedAt ?: JSONObject.NULL)
+            .put("rejectedAt", order.rejectedAt ?: JSONObject.NULL)
+            .put("batchItemsJson", order.batchItemsJson)
+    }
+
+    private fun extractCodes(obj: JSONObject): List<String> {
+        val arr = obj.optJSONArray("vouchers")
+            ?: obj.optJSONArray("generatedCodes")
+            ?: obj.optJSONArray("codes")
+        if (arr != null) {
+            return buildList {
+                for (i in 0 until arr.length()) {
+                    val item = arr.opt(i)
+                    val code = when (item) {
+                        is JSONObject -> item.optString("code").ifBlank { item.optString("name") }
+                        else -> item?.toString().orEmpty()
+                    }.trim()
+                    if (code.isNotEmpty()) add(code)
+                }
+            }
+        }
+        val rawStr = obj.optString("generatedCodes").ifBlank { obj.optString("vouchers") }
+        return rawStr.split("\n", ",").map { it.trim() }.filter { it.isNotEmpty() }
+    }
+
+    private fun extractUsedCount(obj: JSONObject): Int {
+        val arr = obj.optJSONArray("vouchers") ?: return 0
+        var used = 0
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            if (item.optBoolean("used", false) || item.optBoolean("redeemed", false)) used++
+        }
+        return used
+    }
+
+    private fun extractBatchItemsJson(obj: JSONObject): String {
+        val rawStr = obj.optString("batchItemsJson").trim()
+        if (rawStr.isNotEmpty()) {
+            val decoded = VoucherOrderEntity.decodeLineItems(rawStr)
+            return if (decoded.isNotEmpty()) VoucherOrderEntity.encodeLineItems(decoded) else rawStr
+        }
+        val itemsArr = obj.optJSONArray("batchItems") ?: obj.optJSONArray("items") ?: return ""
+        val parsed = mutableListOf<OrderLineItem>()
+        for (i in 0 until itemsArr.length()) {
+            val item = itemsArr.optJSONObject(i) ?: continue
+            val itemCodes = extractCodes(item)
+            parsed.add(
+                OrderLineItem(
+                    promoId = item.optLong("promoId", 0L),
+                    promoTitle = VoucherOrderEntity.normalizePesoText(item.optString("promoTitle")),
+                    promoDuration = VoucherOrderEntity.normalizePesoText(item.optString("promoDuration")),
+                    mikrotikProfile = item.optString("mikrotikProfile"),
+                    unitPrice = item.optDouble("unitPrice", 0.0),
+                    quantity = item.optInt("quantity", 0),
+                    lineTotal = item.optDouble("lineTotal", 0.0),
+                    discountAmount = item.optDouble("discountAmount", 0.0),
+                    netAmountToPay = item.optDouble("netAmountToPay", 0.0),
+                    generatedCodes = itemCodes,
+                    redeemedCount = item.optInt("redeemedCount", 0)
+                )
+            )
+        }
+        return if (parsed.isNotEmpty()) VoucherOrderEntity.encodeLineItems(parsed) else ""
+    }
+
+    private fun httpRequest(
+        method: String,
+        path: String,
+        body: JSONObject? = null,
+        readTimeoutMs: Int = 10_000
+    ): Pair<Int, String>? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL("$baseUrl$path").openConnection() as HttpURLConnection).apply {
+                requestMethod = method
+                connectTimeout = 6_000
+                readTimeout = readTimeoutMs
+                setRequestProperty("Accept", "application/json")
+                if (apiKey.isNotBlank()) setRequestProperty("x-api-key", apiKey)
+                if (body != null) {
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                    outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                }
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            code to text
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun encodeFileToDataUrl(file: File): String? = runCatching {
+        if (file.length() > MAX_UPLOAD_BYTES) return null
+        val bytes = file.readBytes()
+        val ext = file.extension.lowercase(Locale.US)
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            ?.takeIf { it.startsWith("image/") }
+            ?: "image/jpeg"
+        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        "data:$mime;base64,$b64"
+    }.getOrNull()
+
+    private fun parseTimestamp(raw: Any?, fallback: Long): Long {
+        if (raw == null || raw === JSONObject.NULL) return fallback
+        when (raw) {
+            is Number -> return raw.toLong()
+            is String -> {
+                raw.toLongOrNull()?.let { return it }
+                val patterns = listOf(
+                    "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+                    "yyyy-MM-dd'T'HH:mm:ss'Z'",
+                    "yyyy-MM-dd HH:mm:ss"
+                )
+                for (pattern in patterns) {
+                    runCatching {
+                        SimpleDateFormat(pattern, Locale.US).apply {
+                            timeZone = TimeZone.getTimeZone("UTC")
+                        }.parse(raw)?.time
+                    }.getOrNull()?.let { return it }
+                }
+            }
+        }
+        return fallback
+    }
+
+    companion object {
+        const val DEFAULT_RELAY_URL = "http://207.148.65.231:3001"
+        private const val MAX_UPLOAD_BYTES = 4L * 1024L * 1024L
+
+        fun resolveBaseUrl(raw: String): String {
+            val trimmed = raw.trim().trimEnd('/')
+            return if (trimmed.isEmpty() || trimmed.contains("YOUR_MIKROTIK_RELAY_BASE_URL", ignoreCase = true)) {
+                DEFAULT_RELAY_URL
+            } else {
+                trimmed
+            }
+        }
+
+        fun resolveImageUrl(pathOrUrl: String?, relayBaseUrl: String = DEFAULT_RELAY_URL): String? {
+            val clean = pathOrUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            return when {
+                clean.startsWith("http://", ignoreCase = true) ||
+                    clean.startsWith("https://", ignoreCase = true) -> clean
+                clean.startsWith("/") && !clean.startsWith("/data/") && !clean.startsWith("/storage/") ->
+                    "${resolveBaseUrl(relayBaseUrl)}$clean"
+                else -> clean
+            }
+        }
+
+        fun isRemoteUrl(pathOrUrl: String?): Boolean {
+            val clean = pathOrUrl?.trim().orEmpty()
+            return clean.startsWith("http://", ignoreCase = true) ||
+                clean.startsWith("https://", ignoreCase = true)
+        }
+    }
+}

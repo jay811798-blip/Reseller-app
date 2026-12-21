@@ -43,8 +43,10 @@ import androidx.compose.material.icons.rounded.Percent
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.ReceiptLong
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Storefront
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
@@ -66,6 +68,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -103,6 +106,7 @@ import com.example.data.local.entity.ResellerEntity
 import com.example.data.local.entity.TicketPromoEntity
 import com.example.data.local.entity.VoucherOrderEntity
 import com.example.data.repository.CartItemRequest
+import com.example.data.repository.RelaySyncRepository
 import com.example.data.repository.VoucherRepository
 import com.example.ui.components.BannerType
 import com.example.ui.components.BluetoothThermalPrinterDialog
@@ -175,6 +179,8 @@ fun ResellerDashboardScreen(
     onNotifyInfo: (String) -> Unit,
     onClearFeedback: () -> Unit,
     onLogoutClick: () -> Unit,
+    isSyncing: Boolean = false,
+    onRefreshClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var selectedTab by rememberSaveable { mutableStateOf(ResellerTab.ORDER_TICKETS) }
@@ -192,6 +198,18 @@ fun ResellerDashboardScreen(
                     )
                 },
                 actions = {
+                    IconButton(
+                        onClick = onRefreshClick,
+                        enabled = !isSyncing,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("reseller_refresh_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Sync from server"
+                        )
+                    }
                     IconButton(
                         onClick = onLogoutClick,
                         modifier = Modifier
@@ -924,10 +942,13 @@ private fun OrderTicketsTab(
                     }
 
                     // Admin's GCash QR Code Image
-                    val qrFile = remember(adminSettings.gcashQrImagePath) {
-                        StorageHelper.safeExistingFile(adminSettings.gcashQrImagePath)
+                    val qrModel: Any? = remember(adminSettings.gcashQrImagePath) {
+                        val path = adminSettings.gcashQrImagePath
+                        if (RelaySyncRepository.isRemoteUrl(path)) path
+                        else StorageHelper.safeExistingFile(path)
                     }
-                    if (qrFile != null) {
+                    val qrCacheKey = adminSettings.gcashQrImagePath.orEmpty()
+                    if (qrModel != null) {
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
@@ -937,9 +958,9 @@ private fun OrderTicketsTab(
                                 .padding(12.dp)
                         ) {
                             AsyncImage(
-                                model = remember(qrFile.absolutePath) {
+                                model = remember(qrCacheKey) {
                                     ImageRequest.Builder(context)
-                                        .data(qrFile)
+                                        .data(qrModel)
                                         .size(600)
                                         .crossfade(true)
                                         .build()
@@ -1454,6 +1475,94 @@ private fun MyTicketsTab(
                                     )
                                 }
                             }
+                        }
+
+                        val proofContext = LocalContext.current
+                        val proofModel: Any? = remember(order.receiptImagePath) {
+                            val path = order.receiptImagePath
+                            if (RelaySyncRepository.isRemoteUrl(path)) path
+                            else StorageHelper.safeExistingFile(path)
+                        }
+                        val proofKey = order.receiptImagePath.orEmpty()
+                        var showOrderProofDialog by rememberSaveable(order.id) { mutableStateOf(false) }
+                        if (proofModel != null) {
+                            OutlinedCard(
+                                onClick = { showOrderProofDialog = true },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("reseller_order_receipt_preview_${order.id}")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = Modifier.padding(10.dp)
+                                ) {
+                                    AsyncImage(
+                                        model = remember(proofKey) {
+                                            ImageRequest.Builder(proofContext)
+                                                .data(proofModel)
+                                                .size(240)
+                                                .crossfade(true)
+                                                .build()
+                                        },
+                                        contentDescription = "Uploaded payment proof screenshot",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(56.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                    )
+                                    Column(
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text(
+                                            text = "Payment Proof Screenshot",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            text = "Tap to view full receipt",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (showOrderProofDialog && proofModel != null) {
+                            AlertDialog(
+                                onDismissRequest = { showOrderProofDialog = false },
+                                title = {
+                                    Text(
+                                        text = "Payment Proof • Order #${order.id}",
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+                                },
+                                text = {
+                                    AsyncImage(
+                                        model = remember(proofKey) {
+                                            ImageRequest.Builder(proofContext)
+                                                .data(proofModel)
+                                                .size(600)
+                                                .crossfade(true)
+                                                .build()
+                                        },
+                                        contentDescription = "Full payment proof screenshot",
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(340.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                    )
+                                },
+                                confirmButton = {
+                                    TextButton(onClick = { showOrderProofDialog = false }) {
+                                        Text("Close")
+                                    }
+                                }
+                            )
                         }
 
                         if (isRejected) {

@@ -25,7 +25,10 @@ class MainActivity : ComponentActivity() {
             database = database,
             relayBaseUrl = BuildConfig.MIKROTIK_RELAY_BASE_URL
         )
-        val voucherRepository = VoucherRepository(database = database)
+        val voucherRepository = VoucherRepository(
+            database = database,
+            relayBaseUrlOverride = BuildConfig.MIKROTIK_RELAY_BASE_URL
+        )
         val authFactory = AuthViewModelFactory(authRepository)
         val dashboardFactory = DashboardViewModelFactory(voucherRepository)
 

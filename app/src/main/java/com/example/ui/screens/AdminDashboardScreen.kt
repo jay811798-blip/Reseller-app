@@ -44,6 +44,7 @@ import androidx.compose.material.icons.rounded.LocationCity
 import androidx.compose.material.icons.rounded.Payments
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.ReceiptLong
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Settings
@@ -107,6 +108,7 @@ import com.example.data.local.entity.ResellerEntity
 import com.example.data.local.entity.VoucherOrderEntity
 import com.example.data.repository.MonthYearKey
 import com.example.data.repository.PromoDraft
+import com.example.data.repository.RelaySyncRepository
 import com.example.data.repository.VoucherRepository
 import com.example.ui.components.BannerType
 import com.example.ui.components.MobileNumberField
@@ -191,6 +193,8 @@ fun AdminDashboardScreen(
     onDismissErrorAlert: () -> Unit,
     onClearAdminFeedback: () -> Unit,
     onLogoutClick: () -> Unit,
+    isSyncing: Boolean = false,
+    onRefreshClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var selectedTab by rememberSaveable { mutableStateOf(AdminTab.OVERVIEW) }
@@ -212,6 +216,18 @@ fun AdminDashboardScreen(
                     )
                 },
                 actions = {
+                    IconButton(
+                        onClick = onRefreshClick,
+                        enabled = !isSyncing,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("admin_topbar_refresh_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Sync from server"
+                        )
+                    }
                     IconButton(
                         onClick = onLogoutClick,
                         modifier = Modifier
@@ -1118,11 +1134,22 @@ private fun AdminOrderCard(
             }
 
             val context = LocalContext.current
-            val receiptFile = remember(order.receiptImagePath) {
-                StorageHelper.safeExistingFile(order.receiptImagePath)
+            val receiptModel: Any? = remember(order.receiptImagePath) {
+                val path = order.receiptImagePath
+                if (RelaySyncRepository.isRemoteUrl(path)) path
+                else StorageHelper.safeExistingFile(path)
             }
+            val receiptLabel = remember(order.receiptImagePath) {
+                val raw = order.receiptImagePath.orEmpty()
+                if (RelaySyncRepository.isRemoteUrl(raw)) {
+                    raw.substringAfterLast('/').ifBlank { "Uploaded proof" }
+                } else {
+                    StorageHelper.safeExistingFile(raw)?.name ?: "Uploaded proof"
+                }
+            }
+            val receiptCacheKey = order.receiptImagePath.orEmpty()
             var showReceiptDialog by rememberSaveable(order.id) { mutableStateOf(false) }
-            if (receiptFile != null) {
+            if (receiptModel != null) {
                 OutlinedCard(
                     onClick = { showReceiptDialog = true },
                     shape = RoundedCornerShape(12.dp),
@@ -1137,9 +1164,9 @@ private fun AdminOrderCard(
                         modifier = Modifier.padding(10.dp)
                     ) {
                         AsyncImage(
-                            model = remember(receiptFile.absolutePath) {
+                            model = remember(receiptCacheKey) {
                                 ImageRequest.Builder(context)
-                                    .data(receiptFile)
+                                    .data(receiptModel)
                                     .size(300)
                                     .crossfade(true)
                                     .build()
@@ -1160,7 +1187,7 @@ private fun AdminOrderCard(
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
-                                text = receiptFile.name,
+                                text = receiptLabel,
                                 fontFamily = JetBrainsMonoFontFamily,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1177,7 +1204,7 @@ private fun AdminOrderCard(
                 }
             }
 
-            if (showReceiptDialog && receiptFile != null) {
+            if (showReceiptDialog && receiptModel != null) {
                 AlertDialog(
                     onDismissRequest = { showReceiptDialog = false },
                     title = {
@@ -1189,9 +1216,9 @@ private fun AdminOrderCard(
                     text = {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             AsyncImage(
-                                model = remember(receiptFile.absolutePath) {
+                                model = remember(receiptCacheKey) {
                                     ImageRequest.Builder(context)
-                                        .data(receiptFile)
+                                        .data(receiptModel)
                                         .size(600)
                                         .crossfade(true)
                                         .build()
@@ -1204,7 +1231,7 @@ private fun AdminOrderCard(
                                     .clip(RoundedCornerShape(12.dp))
                             )
                             Text(
-                                text = receiptFile.name,
+                                text = receiptLabel,
                                 fontFamily = JetBrainsMonoFontFamily,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
