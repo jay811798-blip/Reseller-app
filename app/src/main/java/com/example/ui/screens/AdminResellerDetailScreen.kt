@@ -32,11 +32,13 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Percent
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.ReceiptLong
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalIconButton
@@ -108,6 +110,8 @@ fun AdminResellerDetailScreen(
     onBackClick: () -> Unit,
     onSaveCommission: (resellerId: Long, commissionInput: String) -> Unit,
     onDeleteReseller: (resellerId: Long, onDone: () -> Unit) -> Unit,
+    isSyncing: Boolean = false,
+    onRefreshClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     if (reseller == null) {
@@ -210,6 +214,27 @@ fun AdminResellerDetailScreen(
                             imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                             contentDescription = stringResource(R.string.cd_back)
                         )
+                    }
+                },
+                actions = {
+                    IconButton(
+                        onClick = onRefreshClick,
+                        enabled = !isSyncing,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("reseller_detail_refresh_button")
+                    ) {
+                        if (isSyncing) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Refresh reseller data"
+                            )
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent)
@@ -407,38 +432,46 @@ fun AdminResellerDetailScreen(
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                         modifier = Modifier.padding(18.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier.fillMaxWidth()
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.CalendarMonth,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.primary
                                 )
-                                Column {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .widthIn(min = 0.dp)
+                                ) {
                                     Text(
                                         text = "Monthly Ticket Report",
                                         style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.Bold
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
                                         text = "${monthlySummary.approvedOrderCount} approved ${if (monthlySummary.approvedOrderCount == 1) "batch" else "batches"}",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
 
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
                             ) {
                                 FilledTonalIconButton(
                                     onClick = {

@@ -13,16 +13,20 @@ import com.example.data.local.entity.TicketPromoEntity
 import com.example.data.local.entity.VoucherOrderEntity
 import com.example.util.StorageHelper
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.CacheControl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -58,6 +62,13 @@ class RelaySyncRepository(
     @Volatile
     var lastRemotePromoBarangayIds: Set<Long> = emptySet()
         private set
+
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
+        .cache(null)
+        .build()
 
     suspend fun hydrateForAdmin(): RelaySyncSummary = withContext(Dispatchers.IO) {
         syncMutex.withLock {
@@ -237,14 +248,17 @@ class RelaySyncRepository(
         promos: List<TicketPromoEntity>,
         hasCustomPromos: Boolean = true
     ) = withContext(Dispatchers.IO) {
-        val promosArray = JSONArray()
+        val profilesArray = JSONArray()
         promos.forEach { p ->
-            promosArray.put(
+            val cleanTitle = VoucherOrderEntity.normalizePesoText(p.title).trim()
+            val cleanProfile = p.mikrotikProfile.trim()
+            profilesArray.put(
                 JSONObject()
                     .put("id", p.id)
-                    .put("title", VoucherOrderEntity.normalizePesoText(p.title).trim())
+                    .put("title", cleanTitle)
                     .put("price", p.price)
-                    .put("mikrotikProfile", p.mikrotikProfile.trim())
+                    .put("mikrotikProfile", cleanProfile)
+                    .put("profile", cleanProfile)
                     .put("isActive", p.isActive)
             )
         }
@@ -260,10 +274,24 @@ class RelaySyncRepository(
             .put("hotspotHeaderName", barangay.hotspotHeaderName)
             .put("voucherCodeLength", barangay.voucherCodeLength)
             .put("voucherCodeCharset", barangay.voucherCodeCharset)
-            .put("promos", promosArray)
+            .put("profiles", profilesArray)
+            .put("promos", profilesArray)
             .apply { if (hasCustomPromos) put("hasCustomPromos", true) }
-        httpRequest("POST", "/api/config/sync", payload)
-        httpRequest("POST", "/api/barangays", payload)
+        val resp = httpRequest("POST", "/api/barangays", payload)
+        if (resp != null && resp.first in 200..299 && resp.second.isNotBlank()) {
+            runCatching {
+                val root = JSONObject(resp.second)
+                val returnedBarangay = root.optJSONObject("barangay") ?: root
+                val returnedProfiles = extractPromoArray(returnedBarangay, barangay.id)
+                val hasCustomFlag = returnedBarangay.optBoolean("hasCustomPromos", false) ||
+                    returnedBarangay.optBoolean("promosSynced", false) ||
+                    returnedBarangay.optBoolean("customPromos", false) ||
+                    hasCustomPromos
+                if (returnedProfiles != null && (returnedProfiles.isNotEmpty() || hasCustomFlag)) {
+                    reconcileBarangayPromos(barangay.id, returnedProfiles)
+                }
+            }
+        }
     }
 
     suspend fun pushResellerToServer(reseller: ResellerEntity) = withContext(Dispatchers.IO) {
@@ -271,12 +299,67 @@ class RelaySyncRepository(
             .put("fullName", reseller.fullName)
             .put("name", reseller.fullName)
             .put("mobile", reseller.mobileNumber)
+            .put("commission", reseller.commissionRate)
+            .put("commissionPercent", reseller.commissionRate)
             .put("commissionRate", reseller.commissionRate)
             .put("barangay", reseller.originBarangay)
             .put("barangayId", reseller.barangayId ?: JSONObject.NULL)
             .put("createdAt", reseller.createdAt)
             .put("active", true)
         httpRequest("POST", "/api/resellers/sync", payload)
+    }
+
+    suspend fun updateResellerCommissionOnServer(
+        mobileNumber: String,
+        commission: Double
+    ): ResellerEntity? = withContext(Dispatchers.IO) {
+        val cleanMobile = mobileNumber.trim()
+        if (cleanMobile.isEmpty()) return@withContext null
+        val encoded = URLEncoder.encode(cleanMobile, "UTF-8").replace("+", "%20")
+        val payload = JSONObject().put("commission", commission)
+        val resp = httpRequest("PATCH", "/api/resellers/$encoded/commission", payload)
+            ?: return@withContext null
+        if (resp.first !in 200..299 || resp.second.isBlank()) return@withContext null
+        runCatching {
+            val root = JSONObject(resp.second)
+            if (!root.optBoolean("ok", true)) return@runCatching null
+            val r = root.optJSONObject("reseller") ?: root
+            val existing = findResellerByMobile(cleanMobile)
+            val returnedMobile = r.optString("mobile").ifBlank { r.optString("mobileNumber") }.ifBlank { cleanMobile }.trim()
+            val remoteName = r.optString("fullName").ifBlank { r.optString("name") }.trim()
+            val mergedName = when {
+                remoteName.isNotBlank() && !isMobileLikeName(remoteName, returnedMobile) -> remoteName
+                existing != null && existing.fullName.isNotBlank() -> existing.fullName
+                else -> remoteName.ifBlank { returnedMobile }
+            }
+            val parsedCommission = parseNormalizedCommission(r) ?: commission
+            val barangayName = r.optString("barangay").ifBlank { r.optString("originBarangay") }.trim()
+            val barangay = if (barangayName.isNotBlank()) findBarangayLocal("", barangayName) else null
+            val safeCommission = parsedCommission.coerceIn(0.0, 100.0)
+            if (existing != null) {
+                val updated = existing.copy(
+                    fullName = mergedName,
+                    commissionRate = safeCommission,
+                    barangayId = barangay?.id ?: existing.barangayId,
+                    originBarangay = barangay?.originLabel ?: barangayName.ifBlank { existing.originBarangay }
+                )
+                resellerDao.updateReseller(updated)
+                updated
+            } else {
+                val insertedId = resellerDao.insertReseller(
+                    ResellerEntity(
+                        fullName = mergedName,
+                        mobileNumber = returnedMobile,
+                        passwordHash = r.optString("passwordHash"),
+                        commissionRate = safeCommission,
+                        barangayId = barangay?.id,
+                        originBarangay = barangay?.originLabel ?: barangayName,
+                        createdAt = parseTimestamp(r.opt("createdAt"), System.currentTimeMillis())
+                    )
+                )
+                resellerDao.getById(insertedId)
+            }
+        }.getOrNull()
     }
 
     suspend fun deleteResellerFromServer(mobileNumber: String): Boolean = withContext(Dispatchers.IO) {
@@ -359,9 +442,10 @@ class RelaySyncRepository(
             val syncedPromoBarangayIds = mutableSetOf<Long>()
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
+                val remoteId = item.optString("id").trim()
                 val name = item.optString("name").trim()
                 if (name.isEmpty()) continue
-                val local = barangayDao.findByName(name)
+                val local = findBarangayLocal(remoteId, name)
                 val remotePass = item.optString("apiPassword", "")
                 val finalPass = remotePass.ifBlank { local?.apiPassword.orEmpty() }
                 val originLabel = item.optString("originLabel").ifBlank { local?.originLabel ?: name }
@@ -392,64 +476,15 @@ class RelaySyncRepository(
                 }
                 barangayCount++
 
-                val promosArr = item.optJSONArray("promos")
-                if (promosArr != null) {
+                val parsedRemotePromos = extractPromoArray(item, barangayId)
+                if (parsedRemotePromos != null) {
                     val hasCustomFlag = item.optBoolean("hasCustomPromos", false) ||
                         item.optBoolean("promosSynced", false) ||
                         item.optBoolean("customPromos", false)
-                    val parsedRemotePromos = buildList {
-                        for (j in 0 until promosArr.length()) {
-                            val p = promosArr.optJSONObject(j) ?: continue
-                            val rawTitle = p.optString("title").trim()
-                            val title = VoucherOrderEntity.normalizePesoText(rawTitle).trim()
-                            val price = p.optDouble("price", Double.NaN)
-                            val profile = p.optString("mikrotikProfile")
-                                .ifBlank { p.optString("profile") }
-                                .trim()
-                            if (title.isEmpty() || !price.isFinite() || price <= 0.0 || profile.isEmpty()) continue
-                            add(
-                                TicketPromoEntity(
-                                    barangayId = barangayId,
-                                    title = title,
-                                    price = price,
-                                    mikrotikProfile = profile,
-                                    isActive = p.optBoolean("isActive", true)
-                                )
-                            )
-                        }
-                    }
-
                     val shouldReconcile = parsedRemotePromos.isNotEmpty() || hasCustomFlag
                     if (shouldReconcile) {
                         syncedPromoBarangayIds.add(barangayId)
-                        val existingPromos = ticketPromoDao.getPromosForBarangay(barangayId)
-                        val matchedLocalIds = mutableSetOf<Long>()
-                        for (remotePromo in parsedRemotePromos) {
-                            val match = existingPromos.firstOrNull { localPromo ->
-                                localPromo.id !in matchedLocalIds && (
-                                    localPromo.mikrotikProfile.equals(remotePromo.mikrotikProfile, ignoreCase = true) ||
-                                        (localPromo.title.equals(remotePromo.title, ignoreCase = true) &&
-                                            kotlin.math.abs(localPromo.price - remotePromo.price) < 0.01)
-                                    )
-                            }
-                            if (match != null) {
-                                matchedLocalIds.add(match.id)
-                                ticketPromoDao.updatePromo(
-                                    match.copy(
-                                        title = remotePromo.title,
-                                        price = remotePromo.price,
-                                        mikrotikProfile = remotePromo.mikrotikProfile,
-                                        isActive = remotePromo.isActive
-                                    )
-                                )
-                            } else {
-                                ticketPromoDao.insertPromo(remotePromo)
-                            }
-                            promoCount++
-                        }
-                        existingPromos
-                            .filter { it.id !in matchedLocalIds }
-                            .forEach { stale -> ticketPromoDao.deletePromoById(stale.id) }
+                        promoCount += reconcileBarangayPromos(barangayId, parsedRemotePromos)
                     }
                 }
             }
@@ -460,36 +495,44 @@ class RelaySyncRepository(
         }.getOrDefault(Triple(0, 0, false))
     }
 
-    private suspend fun hydrateResellers(): Pair<Int, Boolean> {
+    suspend fun hydrateResellers(): Pair<Int, Boolean> {
         val resp = httpRequest("GET", "/api/resellers") ?: return 0 to false
         if (resp.first !in 200..299 || resp.second.isBlank()) return 0 to false
         return runCatching {
-            val root = JSONObject(resp.second)
-            if (!root.optBoolean("ok", true)) return@runCatching 0 to false
-            val arr = root.optJSONArray("resellers") ?: return@runCatching 0 to true
+            val trimmed = resp.second.trim()
+            val arr = if (trimmed.startsWith("[")) {
+                JSONArray(trimmed)
+            } else {
+                val root = JSONObject(trimmed)
+                if (!root.optBoolean("ok", true)) return@runCatching 0 to false
+                root.optJSONArray("resellers") ?: return@runCatching 0 to true
+            }
+            val serverMobileKeys = mutableSetOf<String>()
             var count = 0
             for (i in 0 until arr.length()) {
                 val r = arr.optJSONObject(i) ?: continue
                 val mobile = r.optString("mobile").ifBlank { r.optString("mobileNumber") }.trim()
                 if (mobile.isEmpty()) continue
+                val mobileKey = normalizeMobileKey(mobile)
+                if (mobileKey.isNotEmpty()) serverMobileKeys.add(mobileKey)
+
                 val remoteName = r.optString("fullName")
                     .ifBlank { r.optString("name") }
                     .trim()
                 val barangayName = r.optString("barangay")
                     .ifBlank { r.optString("originBarangay") }
                     .trim()
-                val barangay = if (barangayName.isNotBlank()) barangayDao.findByName(barangayName) else null
-                val existing = resellerDao.findByMobileNumber(mobile)
+                val barangay = if (barangayName.isNotBlank()) findBarangayLocal("", barangayName) else null
+                val existing = findResellerByMobile(mobile)
                 val mergedName = when {
                     remoteName.isNotBlank() && !isMobileLikeName(remoteName, mobile) -> remoteName
                     existing != null && existing.fullName.isNotBlank() -> existing.fullName
                     else -> remoteName.ifBlank { mobile }
                 }
-                val parsedCommission = optFiniteDouble(r, "commissionRate")
+                val parsedCommission = parseNormalizedCommission(r)
                 val mergedCommission = when {
-                    parsedCommission != null && parsedCommission > 0.0 -> parsedCommission
-                    existing != null && existing.commissionRate > 0.0 -> existing.commissionRate
-                    else -> parsedCommission ?: existing?.commissionRate ?: 0.0
+                    parsedCommission != null -> parsedCommission.coerceIn(0.0, 100.0)
+                    else -> existing?.commissionRate ?: 0.0
                 }
                 val remoteHash = r.optString("passwordHash").ifBlank { existing?.passwordHash.orEmpty() }
                 if (existing != null) {
@@ -517,8 +560,130 @@ class RelaySyncRepository(
                 }
                 count++
             }
+            // Treat GET /api/resellers as the source of truth: remove deleted/stale local resellers
+            resellerDao.getAllResellers()
+                .filter { local ->
+                    val key = normalizeMobileKey(local.mobileNumber)
+                    key.isEmpty() || key !in serverMobileKeys
+                }
+                .forEach { stale ->
+                    resellerDao.deleteResellerById(stale.id)
+                }
             count to true
         }.getOrDefault(0 to false)
+    }
+
+    private suspend fun findBarangayLocal(remoteId: String, name: String): BarangayEntity? {
+        barangayDao.findByName(name)?.let { return it }
+        if (remoteId.isNotBlank()) {
+            barangayDao.findByName(remoteId)?.let { return it }
+        }
+        val normName = normalizeBarangayKey(name)
+        val normId = normalizeBarangayKey(remoteId)
+        return barangayDao.getAllBarangays().firstOrNull { local ->
+            val localNameKey = normalizeBarangayKey(local.name)
+            val localOriginKey = normalizeBarangayKey(local.originLabel)
+            (normName.isNotEmpty() && (localNameKey == normName || localOriginKey == normName)) ||
+                (normId.isNotEmpty() && (localNameKey == normId || localOriginKey == normId))
+        }
+    }
+
+    private suspend fun findResellerByMobile(mobile: String): ResellerEntity? {
+        resellerDao.findByMobileNumber(mobile)?.let { return it }
+        val key = normalizeMobileKey(mobile)
+        if (key.isEmpty()) return null
+        return resellerDao.getAllResellers().firstOrNull { normalizeMobileKey(it.mobileNumber) == key }
+    }
+
+    private fun normalizeBarangayKey(raw: String): String =
+        raw.trim().lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
+
+    private fun normalizeMobileKey(raw: String): String =
+        raw.filter { it.isDigit() }
+
+    private fun parseNormalizedCommission(obj: JSONObject): Double? =
+        optFiniteDouble(obj, "commission")
+            ?: optFiniteDouble(obj, "commissionPercent")
+            ?: optFiniteDouble(obj, "commissionRate")
+
+    private fun extractPromoArray(item: JSONObject, barangayId: Long): List<TicketPromoEntity>? {
+        val profilesArr = item.optJSONArray("profiles")
+        val promosArr = item.optJSONArray("promos")
+        val parsedProfiles = parsePromoList(profilesArr, barangayId)
+        if (parsedProfiles.isNotEmpty()) return parsedProfiles
+        val parsedPromos = parsePromoList(promosArr, barangayId)
+        if (parsedPromos.isNotEmpty()) return parsedPromos
+        return when {
+            profilesArr != null -> emptyList()
+            promosArr != null -> emptyList()
+            else -> null
+        }
+    }
+
+    private fun parsePromoList(arr: JSONArray?, barangayId: Long): List<TicketPromoEntity> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (j in 0 until arr.length()) {
+                val p = arr.optJSONObject(j) ?: continue
+                val rawTitle = p.optString("title")
+                    .ifBlank { p.optString("label") }
+                    .ifBlank { p.optString("name") }
+                    .trim()
+                val title = VoucherOrderEntity.normalizePesoText(rawTitle).trim()
+                val price = optFiniteDouble(p, "price") ?: optFiniteDouble(p, "amount") ?: Double.NaN
+                val profile = p.optString("mikrotikProfile")
+                    .ifBlank { p.optString("profile") }
+                    .ifBlank { p.optString("code") }
+                    .trim()
+                if (title.isEmpty() || !price.isFinite() || price <= 0.0 || profile.isEmpty()) continue
+                add(
+                    TicketPromoEntity(
+                        barangayId = barangayId,
+                        title = title,
+                        price = price,
+                        mikrotikProfile = profile,
+                        isActive = p.optBoolean("isActive", p.optBoolean("active", true))
+                    )
+                )
+            }
+        }
+    }
+
+    private suspend fun reconcileBarangayPromos(
+        barangayId: Long,
+        parsedRemotePromos: List<TicketPromoEntity>
+    ): Int {
+        lastRemotePromoBarangayIds = lastRemotePromoBarangayIds + barangayId
+        val existingPromos = ticketPromoDao.getPromosForBarangay(barangayId)
+        val matchedLocalIds = mutableSetOf<Long>()
+        var promoCount = 0
+        for (remotePromo in parsedRemotePromos) {
+            val match = existingPromos.firstOrNull { localPromo ->
+                localPromo.id !in matchedLocalIds && (
+                    localPromo.mikrotikProfile.equals(remotePromo.mikrotikProfile, ignoreCase = true) ||
+                        (localPromo.title.equals(remotePromo.title, ignoreCase = true) &&
+                            kotlin.math.abs(localPromo.price - remotePromo.price) < 0.01)
+                    )
+            }
+            if (match != null) {
+                matchedLocalIds.add(match.id)
+                ticketPromoDao.updatePromo(
+                    match.copy(
+                        title = remotePromo.title,
+                        price = remotePromo.price,
+                        mikrotikProfile = remotePromo.mikrotikProfile,
+                        isActive = remotePromo.isActive
+                    )
+                )
+            } else {
+                ticketPromoDao.insertPromo(remotePromo)
+            }
+            promoCount++
+        }
+        existingPromos
+            .filter { it.id !in matchedLocalIds }
+            .forEach { stale -> ticketPromoDao.deletePromoById(stale.id) }
+        return promoCount
     }
 
     private suspend fun hydrateActivationCodes(): Pair<Int, Boolean> {
@@ -626,13 +791,13 @@ class RelaySyncRepository(
             .trim()
         if (mobile.isEmpty()) return
 
-        var reseller = fallbackReseller?.takeIf { it.mobileNumber == mobile }
-            ?: resellerDao.findByMobileNumber(mobile)
+        val reseller = fallbackReseller?.takeIf { normalizeMobileKey(it.mobileNumber) == normalizeMobileKey(mobile) }
+            ?: findResellerByMobile(mobile)
         val barangayName = obj.optString("originBarangay")
             .ifBlank { obj.optString("barangay") }
             .ifBlank { reseller?.originBarangay.orEmpty() }
             .trim()
-        val barangay = if (barangayName.isNotBlank()) barangayDao.findByName(barangayName) else null
+        val barangay = if (barangayName.isNotBlank()) findBarangayLocal("", barangayName) else null
         val remoteResellerName = obj.optString("resellerName")
             .ifBlank { obj.optString("name") }
             .trim()
@@ -641,22 +806,10 @@ class RelaySyncRepository(
             reseller != null && reseller.fullName.isNotBlank() -> reseller.fullName
             else -> remoteResellerName.ifBlank { mobile }
         }
-        val rawCommissionPercent = optFiniteDouble(obj, "commissionPercent")
-            ?: optFiniteDouble(obj, "commissionRate")
-        if (reseller == null) {
-            val id = resellerDao.insertReseller(
-                ResellerEntity(
-                    fullName = resellerName,
-                    mobileNumber = mobile,
-                    passwordHash = "",
-                    commissionRate = rawCommissionPercent?.takeIf { it >= 0.0 } ?: 0.0,
-                    barangayId = barangay?.id,
-                    originBarangay = barangay?.originLabel ?: barangayName,
-                    createdAt = System.currentTimeMillis()
-                )
-            )
-            reseller = resellerDao.getById(id) ?: return
-        }
+        val rawCommissionPercent = parseNormalizedCommission(obj)
+        // Do NOT auto-add resellers from tickets (prevents deleted resellers from reappearing)
+        val resolvedResellerId = reseller?.id ?: 0L
+        val resellerCommissionFallback = reseller?.commissionRate ?: 0.0
 
         val createdAt = parseTimestamp(obj.opt("createdAt"), System.currentTimeMillis())
         val approvedAt = if (obj.has("approvedAt") && !obj.isNull("approvedAt")) {
@@ -687,7 +840,7 @@ class RelaySyncRepository(
         }
         val commissionPercent = when {
             rawCommissionPercent != null && rawCommissionPercent > 0.0 -> rawCommissionPercent
-            reseller.commissionRate > 0.0 -> reseller.commissionRate
+            resellerCommissionFallback > 0.0 -> resellerCommissionFallback
             else -> rawCommissionPercent ?: 0.0
         }
         val discountAmount = optFiniteDouble(obj, "discountAmount")
@@ -740,7 +893,7 @@ class RelaySyncRepository(
             val mergedResellerName = when {
                 remoteResellerName.isNotBlank() && !isMobileLikeName(remoteResellerName, mobile) -> remoteResellerName
                 match.resellerName.isNotBlank() && !isMobileLikeName(match.resellerName, mobile) -> match.resellerName
-                reseller.fullName.isNotBlank() && !isMobileLikeName(reseller.fullName, mobile) -> reseller.fullName
+                reseller != null && reseller.fullName.isNotBlank() && !isMobileLikeName(reseller.fullName, mobile) -> reseller.fullName
                 match.resellerName.isNotBlank() -> match.resellerName
                 else -> resellerName
             }
@@ -749,7 +902,7 @@ class RelaySyncRepository(
             val mergedCommissionPercent = when {
                 rawCommissionPercent != null && rawCommissionPercent > 0.0 -> rawCommissionPercent
                 match.commissionPercent > 0.0 -> match.commissionPercent
-                reseller.commissionRate > 0.0 -> reseller.commissionRate
+                resellerCommissionFallback > 0.0 -> resellerCommissionFallback
                 else -> rawCommissionPercent ?: match.commissionPercent
             }
             val mergedDiscountAmount = if (discountAmount > 0.0) discountAmount else match.discountAmount
@@ -765,7 +918,7 @@ class RelaySyncRepository(
             }
             voucherOrderDao.updateOrder(
                 match.copy(
-                    resellerId = reseller.id,
+                    resellerId = if (resolvedResellerId > 0L) resolvedResellerId else match.resellerId,
                     resellerName = mergedResellerName,
                     resellerMobileNumber = mobile,
                     barangayId = barangay?.id ?: match.barangayId,
@@ -795,10 +948,10 @@ class RelaySyncRepository(
         } else {
             voucherOrderDao.insertOrder(
                 VoucherOrderEntity(
-                    resellerId = reseller.id,
+                    resellerId = resolvedResellerId,
                     resellerName = resellerName,
                     resellerMobileNumber = mobile,
-                    barangayId = barangay?.id ?: reseller.barangayId,
+                    barangayId = barangay?.id ?: reseller?.barangayId,
                     originBarangay = barangay?.originLabel ?: barangayName,
                     promoId = obj.optLong("promoId", 0L),
                     promoTitle = promoTitle,
@@ -930,28 +1083,44 @@ class RelaySyncRepository(
         body: JSONObject? = null,
         readTimeoutMs: Int = 10_000
     ): Pair<Int, String>? {
-        var conn: HttpURLConnection? = null
         return try {
-            conn = (URL("$baseUrl$path").openConnection() as HttpURLConnection).apply {
-                requestMethod = method
-                connectTimeout = 6_000
-                readTimeout = readTimeoutMs
-                setRequestProperty("Accept", "application/json")
-                if (apiKey.isNotBlank()) setRequestProperty("x-api-key", apiKey)
-                if (body != null) {
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                    outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-                }
+            val isGet = method.equals("GET", ignoreCase = true)
+            val finalPath = if (isGet) {
+                val sep = if (path.contains("?")) "&" else "?"
+                "$path${sep}t=${System.currentTimeMillis()}"
+            } else {
+                path
             }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            code to text
+            val requestBody = body?.toString()
+                ?.toRequestBody("application/json; charset=UTF-8".toMediaType())
+            val reqBuilder = Request.Builder()
+                .url("$baseUrl$finalPath")
+                .header("Accept", "application/json")
+                .header("Cache-Control", "no-store, no-cache")
+                .header("Pragma", "no-cache")
+            if (isGet) {
+                reqBuilder.cacheControl(CacheControl.FORCE_NETWORK)
+            }
+            if (apiKey.isNotBlank()) {
+                reqBuilder.header("x-api-key", apiKey)
+            }
+            val upperMethod = method.uppercase(Locale.US)
+            when (upperMethod) {
+                "GET" -> reqBuilder.get()
+                "DELETE" -> if (requestBody != null) reqBuilder.delete(requestBody) else reqBuilder.delete()
+                else -> reqBuilder.method(upperMethod, requestBody ?: "".toRequestBody("application/json; charset=UTF-8".toMediaType()))
+            }
+            val client = if (readTimeoutMs == 10_000) {
+                httpClient
+            } else {
+                httpClient.newBuilder().readTimeout(readTimeoutMs.toLong(), TimeUnit.MILLISECONDS).build()
+            }
+            client.newCall(reqBuilder.build()).execute().use { response ->
+                val text = response.body?.string().orEmpty()
+                response.code to text
+            }
         } catch (_: Exception) {
             null
-        } finally {
-            conn?.disconnect()
         }
     }
 

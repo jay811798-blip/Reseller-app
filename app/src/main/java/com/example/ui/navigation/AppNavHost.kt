@@ -235,6 +235,9 @@ fun HotspotVoucherNavHost(
             arguments = listOf(navArgument("barangayId") { type = NavType.LongType })
         ) { backStackEntry ->
             val barangayId = backStackEntry.arguments?.getLong("barangayId") ?: 0L
+            LaunchedEffect(barangayId) {
+                dashboardViewModel.refreshBarangaysFromServer(showFeedback = false)
+            }
             val barangay = remember(dashboardState.allBarangays, barangayId) {
                 dashboardState.allBarangays.firstOrNull { it.id == barangayId }
             }
@@ -332,6 +335,10 @@ fun HotspotVoucherNavHost(
                 onClearMessages = {
                     dashboardViewModel.clearAdminFeedback()
                     authViewModel.clearActivationCodeMessages()
+                },
+                isSyncing = dashboardState.isSyncing,
+                onRefreshClick = {
+                    dashboardViewModel.refreshBarangaysFromServer(showFeedback = true)
                 }
             )
         }
@@ -341,6 +348,9 @@ fun HotspotVoucherNavHost(
             arguments = listOf(navArgument("resellerId") { type = NavType.LongType })
         ) { backStackEntry ->
             val resellerId = backStackEntry.arguments?.getLong("resellerId") ?: 0L
+            LaunchedEffect(resellerId) {
+                dashboardViewModel.refreshResellersFromServer(showFeedback = false)
+            }
             val reseller = remember(dashboardState.allResellers, resellerId) {
                 dashboardState.allResellers.firstOrNull { it.id == resellerId }
             }
@@ -366,6 +376,10 @@ fun HotspotVoucherNavHost(
                         onDone()
                         navController.popBackStack()
                     }
+                },
+                isSyncing = dashboardState.isSyncing,
+                onRefreshClick = {
+                    dashboardViewModel.refreshResellersFromServer(showFeedback = true)
                 }
             )
         }

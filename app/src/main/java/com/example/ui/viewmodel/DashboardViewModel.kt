@@ -182,6 +182,76 @@ class DashboardViewModel(
         }
     }
 
+    fun refreshBarangaysFromServer(showFeedback: Boolean = false) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncing = true) }
+            val result = runCatching { repository.hydrateBarangaysOnly() }
+            result.fold(
+                onSuccess = { (barangays, promos, reached) ->
+                    _uiState.update { state ->
+                        state.copy(
+                            isSyncing = false,
+                            adminFeedbackMessage = if (showFeedback) {
+                                if (reached) {
+                                    "Synced $barangays barangays and $promos profiles from server."
+                                } else {
+                                    "Offline — showing cached local profiles."
+                                }
+                            } else state.adminFeedbackMessage,
+                            adminFeedbackIsError = if (showFeedback) !reached else state.adminFeedbackIsError
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update { state ->
+                        state.copy(
+                            isSyncing = false,
+                            adminFeedbackMessage = if (showFeedback) {
+                                err.message ?: "Failed to refresh barangay profiles."
+                            } else state.adminFeedbackMessage,
+                            adminFeedbackIsError = if (showFeedback) true else state.adminFeedbackIsError
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun refreshResellersFromServer(showFeedback: Boolean = false) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncing = true) }
+            val result = runCatching { repository.hydrateResellersOnly() }
+            result.fold(
+                onSuccess = { (count, reached) ->
+                    _uiState.update { state ->
+                        state.copy(
+                            isSyncing = false,
+                            adminFeedbackMessage = if (showFeedback) {
+                                if (reached) {
+                                    "Synced $count resellers from server."
+                                } else {
+                                    "Offline — showing cached reseller data."
+                                }
+                            } else state.adminFeedbackMessage,
+                            adminFeedbackIsError = if (showFeedback) !reached else state.adminFeedbackIsError
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update { state ->
+                        state.copy(
+                            isSyncing = false,
+                            adminFeedbackMessage = if (showFeedback) {
+                                err.message ?: "Failed to refresh reseller commission."
+                            } else state.adminFeedbackMessage,
+                            adminFeedbackIsError = if (showFeedback) true else state.adminFeedbackIsError
+                        )
+                    }
+                }
+            )
+        }
+    }
+
     fun hydrateResellerFromServer(
         resellerOverride: ResellerEntity? = null,
         showFeedback: Boolean = false

@@ -147,6 +147,10 @@ class VoucherRepository(
 
     suspend fun hydrateForAdmin(): RelaySyncSummary = relaySync.hydrateForAdmin()
 
+    suspend fun hydrateBarangaysOnly(): Triple<Int, Int, Boolean> = relaySync.hydrateBarangaysAndPromos()
+
+    suspend fun hydrateResellersOnly(): Pair<Int, Boolean> = relaySync.hydrateResellers()
+
     suspend fun hydrateForReseller(reseller: ResellerEntity): Pair<ResellerEntity, RelaySyncSummary> =
         relaySync.hydrateForReseller(reseller)
 
@@ -209,12 +213,11 @@ class VoucherRepository(
                         adminSettingsDao.upsertSettings(settings)
                     }
                 }
-                // Restore barangays and custom promos from VPS relay if Room DB is empty (e.g., after Clear Data)
-                if (barangayDao.getCount() == 0) {
-                    val (restoredCount, _, reached) = relaySync.hydrateBarangaysAndPromos()
-                    if (!reached || restoredCount == 0) {
-                        pullBarangaysFromRelay(forceMerge = false)
-                    }
+                // Always pull latest barangays/profiles and resellers from VPS relay on startup (cache-busted)
+                val (restoredCount, _, reached) = relaySync.hydrateBarangaysAndPromos()
+                runCatching { relaySync.hydrateResellers() }
+                if (barangayDao.getCount() == 0 && (!reached || restoredCount == 0)) {
+                    pullBarangaysFromRelay(forceMerge = false)
                 }
 
                 if (!settings.sampleBarangaysSeeded && barangayDao.getCount() == 0) {
@@ -226,7 +229,7 @@ class VoucherRepository(
                         )
                     )
                 } else {
-                    // Backfill per-barangay promos only for barangays without server-managed custom promos
+                    // Backfill per-barangay promos only for barangays without server-managed custom profiles
                     val remotePromoBarangayIds = relaySync.lastRemotePromoBarangayIds
                     val existingBarangays = barangayDao.getAllBarangays()
                     existingBarangays.forEachIndexed { index, barangay ->
@@ -1142,12 +1145,20 @@ private fun syncBarangayToRelay(
         if (commissionRate < 0.0 || commissionRate > 100.0) {
             return@withContext AuthResult.Error("Commission rate must be between 0% and 100%.")
         }
-        val updated = resellerDao.updateCommissionRate(resellerId, roundCurrency(commissionRate))
+        val rounded = roundCurrency(commissionRate)
+        val existing = resellerDao.getById(resellerId)
+            ?: return@withContext AuthResult.Error("Reseller account not found.")
+        val updated = resellerDao.updateCommissionRate(resellerId, rounded)
         if (updated == 0) {
             return@withContext AuthResult.Error("Reseller account not found.")
         }
-        resellerDao.getById(resellerId)?.let { reseller ->
-            runCatching { relaySync.pushResellerToServer(reseller) }
+        val serverUpdated = runCatching {
+            relaySync.updateResellerCommissionOnServer(existing.mobileNumber, rounded)
+        }.getOrNull()
+        if (serverUpdated == null) {
+            resellerDao.getById(resellerId)?.let { reseller ->
+                runCatching { relaySync.pushResellerToServer(reseller) }
+            }
         }
         AuthResult.Success(Unit)
     }
