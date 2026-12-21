@@ -1318,7 +1318,10 @@ private fun syncBarangayToRelay(
                 batchItemsJson = VoucherOrderEntity.encodeLineItems(resolvedLines)
             )
             val id = voucherOrderDao.insertOrder(order)
-            AuthResult.Success(order.copy(id = id))
+                        val savedOrder = order.copy(id = id)
+            syncPendingOrderToServer(savedOrder)
+            AuthResult.Success(savedOrder)
+
         }
     }
 
