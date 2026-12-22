@@ -175,6 +175,7 @@ class DashboardViewModel(
                 state
             } else {
                 state.copy(
+                    currentReseller = if (previousId != resellerId || resellerId == null) null else state.currentReseller,
                     resellerFeedbackMessage = null,
                     resellerFeedbackIsError = false,
                     pendingReceiptImagePath = null,
@@ -590,8 +591,8 @@ class DashboardViewModel(
                         lastLoadedProfilesResellerId = target.id
                     }
                     _uiState.update { state ->
-                        val baseReseller = fetched.syncedReseller ?: state.currentReseller ?: target
-                        val existingRate = state.currentReseller?.commissionRate?.takeIf { it > 0.0 }
+                        val baseReseller = fetched.syncedReseller ?: state.currentReseller?.takeIf { it.id == target.id } ?: target
+                        val existingRate = state.currentReseller?.takeIf { it.id == target.id }?.commissionRate?.takeIf { it > 0.0 }
                             ?: target.commissionRate
                         val mergedReseller = baseReseller.copy(
                             commissionRate = CommissionHelper.mergeCommission(
@@ -669,8 +670,8 @@ class DashboardViewModel(
                             lastLoadedProfilesResellerId = target.id
                         }
                         _uiState.update { state ->
-                            val baseReseller = fetched.syncedReseller ?: state.currentReseller ?: target
-                            val existingRate = state.currentReseller?.commissionRate?.takeIf { it > 0.0 }
+                            val baseReseller = fetched.syncedReseller ?: state.currentReseller?.takeIf { it.id == target.id } ?: target
+                            val existingRate = state.currentReseller?.takeIf { it.id == target.id }?.commissionRate?.takeIf { it > 0.0 }
                                 ?: target.commissionRate
                             val mergedReseller = baseReseller.copy(
                                 commissionRate = CommissionHelper.mergeCommission(
@@ -716,7 +717,7 @@ class DashboardViewModel(
             result.fold(
                 onSuccess = { (refreshed, summary) ->
                     _uiState.update { state ->
-                        val existingRate = state.currentReseller?.commissionRate?.takeIf { it > 0.0 }
+                        val existingRate = state.currentReseller?.takeIf { it.id == target.id }?.commissionRate?.takeIf { it > 0.0 }
                             ?: target.commissionRate
                         val safeReseller = refreshed.copy(
                             commissionRate = CommissionHelper.mergeCommission(
@@ -1169,10 +1170,11 @@ class DashboardViewModel(
             _uiState.update { it.copy(isBusy = true, adminFeedbackMessage = null) }
             when (val result = repository.updateResellerCommission(resellerId, parsed)) {
                 is AuthResult.Success -> {
+                    val savedRate = result.data.commissionRate
                     _uiState.update {
                         it.copy(
                             isBusy = false,
-                            adminFeedbackMessage = "Reseller commission updated to ${if (parsed % 1.0 == 0.0) parsed.toInt() else parsed}%.",
+                            adminFeedbackMessage = "Reseller commission saved to server: ${CommissionHelper.formatPercent(savedRate)}%.",
                             adminFeedbackIsError = false
                         )
                     }

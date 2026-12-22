@@ -457,16 +457,20 @@ suspend fun updateAdminCredentials(
             setRequestProperty("Content-Type", "application/json")
         }
 
-        val payload = JSONObject()
+        val payloadObj = JSONObject()
             .put("fullName", trimmedName)
             .put("mobile", normalizedNumber)
             .put("password", password)
             .put("passwordHash", passwordHash)
             .put("activationCode", normalizedCode)
-            .put("commissionRate", commissionRate)
             .put("barangayId", barangayId ?: JSONObject.NULL)
             .put("barangay", originBarangay)
-            .toString()
+        if (commissionRate > 0.0) {
+            payloadObj.put("commission", commissionRate)
+            payloadObj.put("commissionPercent", commissionRate)
+            payloadObj.put("commissionRate", commissionRate)
+        }
+        val payload = payloadObj.toString()
 
         conn.outputStream.use { os ->
             os.write(payload.toByteArray(Charsets.UTF_8))
@@ -578,7 +582,7 @@ suspend fun updateAdminCredentials(
             )
             val id = resellerDao.insertReseller(reseller)
             val saved = reseller.copy(id = id)
-            runCatching { relaySync.pushResellerToServer(saved) }
+            runCatching { relaySync.pushResellerToServer(saved, includeCommission = true) }
             AuthResult.Success(saved)
         } catch (_: SQLiteConstraintException) {
             AuthResult.Error("This mobile number is already registered.")
@@ -650,7 +654,17 @@ suspend fun loginReseller(
                 ?.takeIf { it.isNotBlank() }
             ?: normalizedNumber
 
-        val parsedCommission = CommissionHelper.parseCommission(resellerJson)
+        val parsedCommission = CommissionHelper.parseCommission(resellerJson)?.takeIf { it > 0.0 }
+            ?: CommissionHelper.parseCommission(json)?.takeIf { it > 0.0 }
+            ?: CommissionHelper.parseCommission(resellerJson)
+            ?: CommissionHelper.parseCommission(json)
+        val serverCommission = if (parsedCommission == null || parsedCommission <= 0.0) {
+            runCatching { relaySync.fetchResellerCommissionFromServer(normalizedNumber) }.getOrNull()
+                ?.takeIf { it > 0.0 }
+                ?: parsedCommission
+        } else {
+            parsedCommission
+        }
         val originBarangay = resellerJson?.optString("barangay")
             ?.ifBlank { resellerJson.optString("originBarangay") }
             .orEmpty()
@@ -664,7 +678,7 @@ suspend fun loginReseller(
                 passwordHash = passwordHash,
                 commissionRate = CommissionHelper.mergeCommission(
                     existing = existing.commissionRate,
-                    incoming = parsedCommission,
+                    incoming = serverCommission,
                     allowExplicitZero = false
                 ),
                 barangayId = matchedBarangay?.id ?: existing.barangayId,
@@ -679,7 +693,7 @@ suspend fun loginReseller(
                 passwordHash = passwordHash,
                 commissionRate = CommissionHelper.mergeCommission(
                     existing = null,
-                    incoming = parsedCommission,
+                    incoming = serverCommission,
                     allowExplicitZero = false
                 ),
                 barangayId = matchedBarangay?.id,

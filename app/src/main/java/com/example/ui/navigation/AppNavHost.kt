@@ -151,6 +151,11 @@ fun HotspotVoucherNavHost(
         }
 
         composable(AppRoutes.ADMIN_DASHBOARD) {
+            LaunchedEffect(Unit) {
+                if (!dashboardState.isSyncing) {
+                    dashboardViewModel.hydrateAdminFromServer(showFeedback = false)
+                }
+            }
             AdminDashboardScreen(
                 adminMobileNumber = authState.adminMobileNumber,
                 isDefaultPasswordActive = authState.isDefaultAdminPasswordActive,

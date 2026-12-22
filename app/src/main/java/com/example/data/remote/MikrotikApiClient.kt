@@ -2,6 +2,7 @@ package com.example.data.remote
 
 import com.example.BuildConfig
 import com.example.data.local.entity.BarangayEntity
+import com.example.util.CommissionHelper
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.ConnectException
@@ -35,7 +36,9 @@ data class RelayResellerProfile(
     val name: String,
     val mobile: String,
     val barangay: String,
-    val active: Boolean
+    val active: Boolean,
+    val commission: Double = 0.0,
+    val commissionPercent: Double = 0.0
 )
 
 
@@ -516,13 +519,20 @@ if (parseError != null || json == null) {
                 }
                 val r = json.optJSONObject("reseller")
                     ?: return@withContext MikrotikResult.Error("Missing reseller profile.")
+                val parsedCommission = CommissionHelper.parseCommission(r)?.takeIf { it > 0.0 }
+                    ?: CommissionHelper.parseCommission(json)?.takeIf { it > 0.0 }
+                    ?: CommissionHelper.parseCommission(r)
+                    ?: CommissionHelper.parseCommission(json)
+                    ?: 0.0
                 MikrotikResult.Success(
                     RelayResellerProfile(
                         id = r.optString("id"),
                         name = r.optString("name"),
                         mobile = r.optString("mobile"),
                         barangay = r.optString("barangay", "masaga"),
-                        active = r.optBoolean("active", true)
+                        active = r.optBoolean("active", true),
+                        commission = parsedCommission,
+                        commissionPercent = parsedCommission
                     )
                 )
             }
@@ -569,13 +579,16 @@ if (parseError != null || json == null) {
                 }
                 val r = json.optJSONObject("reseller")
                     ?: return@withContext MikrotikResult.Error("Missing reseller profile.")
+                val parsedCommission = CommissionHelper.parseCommission(r) ?: 0.0
                 MikrotikResult.Success(
                     RelayResellerProfile(
                         id = r.optString("id"),
                         name = r.optString("name"),
                         mobile = r.optString("mobile"),
                         barangay = r.optString("barangay", barangay.trim().ifBlank { "masaga" }),
-                        active = r.optBoolean("active", true)
+                        active = r.optBoolean("active", true),
+                        commission = parsedCommission,
+                        commissionPercent = parsedCommission
                     )
                 )
             }
@@ -622,7 +635,11 @@ if (parseError != null || json == null) {
     ): MikrotikResult<List<RelayResellerProfile>> = withContext(Dispatchers.IO) {
         try {
             val base = (normalizeRelayBaseUrl(relayBaseUrl) ?: relayBaseUrl.trim().trimEnd('/'))
-            val reqBuilder = Request.Builder().url("$base/api/resellers").get()
+            val reqBuilder = Request.Builder()
+                .url("$base/api/resellers?t=${System.currentTimeMillis()}")
+                .header("Cache-Control", "no-store, no-cache")
+                .header("Pragma", "no-cache")
+                .get()
             if (relayApiKey.isNotBlank()) {
                 reqBuilder.header("x-api-key", relayApiKey)
             }
@@ -641,13 +658,16 @@ if (parseError != null || json == null) {
                 if (arr != null) {
                     for (i in 0 until arr.length()) {
                         val r = arr.optJSONObject(i) ?: continue
+                        val parsedCommission = CommissionHelper.parseCommission(r) ?: 0.0
                         list.add(
                             RelayResellerProfile(
                                 id = r.optString("id"),
                                 name = r.optString("name"),
                                 mobile = r.optString("mobile"),
                                 barangay = r.optString("barangay", "masaga"),
-                                active = r.optBoolean("active", true)
+                                active = r.optBoolean("active", true),
+                                commission = parsedCommission,
+                                commissionPercent = parsedCommission
                             )
                         )
                     }

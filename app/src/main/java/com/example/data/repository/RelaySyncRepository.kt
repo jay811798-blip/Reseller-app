@@ -70,6 +70,13 @@ data class ServerDeleteResult(
     val isConflict: Boolean get() = httpCode == 409
 }
 
+data class ServerCommissionUpdateResult(
+    val ok: Boolean,
+    val reseller: ResellerEntity? = null,
+    val httpCode: Int = 0,
+    val errorMessage: String? = null
+)
+
 class RelaySyncRepository(
     private val database: AppDatabase,
     relayBaseUrl: String = ""
@@ -466,35 +473,97 @@ class RelaySyncRepository(
         }
     }
 
-    suspend fun pushResellerToServer(reseller: ResellerEntity) = withContext(Dispatchers.IO) {
+    suspend fun pushResellerToServer(
+        reseller: ResellerEntity,
+        includeCommission: Boolean = false
+    ) = withContext(Dispatchers.IO) {
         val payload = JSONObject()
             .put("fullName", reseller.fullName)
             .put("name", reseller.fullName)
             .put("mobile", reseller.mobileNumber)
-            .put("commission", reseller.commissionRate)
-            .put("commissionPercent", reseller.commissionRate)
-            .put("commissionRate", reseller.commissionRate)
             .put("barangay", reseller.originBarangay)
             .put("barangayId", reseller.barangayId ?: JSONObject.NULL)
             .put("createdAt", reseller.createdAt)
             .put("active", true)
+        if (includeCommission && reseller.commissionRate > 0.0) {
+            payload.put("commission", reseller.commissionRate)
+            payload.put("commissionPercent", reseller.commissionRate)
+            payload.put("commissionRate", reseller.commissionRate)
+        }
         httpRequest("POST", "/api/resellers/sync", payload)
     }
+
+    suspend fun fetchResellerCommissionFromServer(mobileNumber: String): Double? =
+        withContext(Dispatchers.IO) {
+            val targetKey = normalizeMobileKey(mobileNumber)
+            if (targetKey.isEmpty()) return@withContext null
+            val resp = httpRequest("GET", "/api/resellers") ?: return@withContext null
+            if (resp.first !in 200..299 || resp.second.isBlank()) return@withContext null
+            runCatching {
+                val trimmed = resp.second.trim()
+                val arr = if (trimmed.startsWith("[")) {
+                    JSONArray(trimmed)
+                } else {
+                    val root = JSONObject(trimmed)
+                    if (!root.optBoolean("ok", true)) return@runCatching null
+                    root.optJSONArray("resellers") ?: return@runCatching null
+                }
+                for (i in 0 until arr.length()) {
+                    val r = arr.optJSONObject(i) ?: continue
+                    val mobile = r.optString("mobile").ifBlank { r.optString("mobileNumber") }.trim()
+                    if (normalizeMobileKey(mobile) == targetKey) {
+                        return@runCatching parseNormalizedCommission(r)
+                    }
+                }
+                null
+            }.getOrNull()
+        }
 
     suspend fun updateResellerCommissionOnServer(
         mobileNumber: String,
         commission: Double
-    ): ResellerEntity? = withContext(Dispatchers.IO) {
+    ): ServerCommissionUpdateResult = withContext(Dispatchers.IO) {
         val cleanMobile = mobileNumber.trim()
-        if (cleanMobile.isEmpty()) return@withContext null
+        if (cleanMobile.isEmpty()) {
+            return@withContext ServerCommissionUpdateResult(
+                ok = false,
+                errorMessage = "Reseller mobile number is missing."
+            )
+        }
         val encoded = URLEncoder.encode(cleanMobile, "UTF-8").replace("+", "%20")
-        val payload = JSONObject().put("commission", commission)
+        val payload = JSONObject()
+            .put("commission", commission)
+            .put("commissionPercent", commission)
         val resp = httpRequest("PATCH", "/api/resellers/$encoded/commission", payload)
-            ?: return@withContext null
-        if (resp.first !in 200..299 || resp.second.isBlank()) return@withContext null
+            ?: return@withContext ServerCommissionUpdateResult(
+                ok = false,
+                errorMessage = "Unable to reach the relay server. Check your connection and try again."
+            )
+        val httpCode = resp.first
+        val rawBody = resp.second
+        if (httpCode !in 200..299 || rawBody.isBlank()) {
+            val serverError = runCatching {
+                val obj = JSONObject(rawBody)
+                obj.optString("error").ifBlank { obj.optString("message") }.takeIf { it.isNotBlank() }
+            }.getOrNull()
+            return@withContext ServerCommissionUpdateResult(
+                ok = false,
+                httpCode = httpCode,
+                errorMessage = serverError ?: "Failed to save commission on relay server (HTTP $httpCode)."
+            )
+        }
         runCatching {
-            val root = JSONObject(resp.second)
-            if (!root.optBoolean("ok", true)) return@runCatching null
+            val root = JSONObject(rawBody)
+            if (!root.optBoolean("ok", true)) {
+                val serverError = root.optString("error")
+                    .ifBlank { root.optString("message") }
+                    .ifBlank { "Relay server rejected commission update." }
+                return@runCatching ServerCommissionUpdateResult(
+                    ok = false,
+                    httpCode = httpCode,
+                    errorMessage = serverError
+                )
+            }
             val r = root.optJSONObject("reseller") ?: root
             val existing = findResellerByMobile(cleanMobile)
             val returnedMobile = r.optString("mobile").ifBlank { r.optString("mobileNumber") }.ifBlank { cleanMobile }.trim()
@@ -512,7 +581,7 @@ class RelaySyncRepository(
                 incoming = parsedCommission ?: commission,
                 allowExplicitZero = true
             )
-            if (existing != null) {
+            val savedReseller = if (existing != null) {
                 val updated = existing.copy(
                     fullName = mergedName,
                     commissionRate = safeCommission,
@@ -535,7 +604,18 @@ class RelaySyncRepository(
                 )
                 resellerDao.getById(insertedId)
             }
-        }.getOrNull()
+            ServerCommissionUpdateResult(
+                ok = true,
+                reseller = savedReseller,
+                httpCode = httpCode
+            )
+        }.getOrElse { err ->
+            ServerCommissionUpdateResult(
+                ok = false,
+                httpCode = httpCode,
+                errorMessage = err.message ?: "Failed to parse commission response from relay server."
+            )
+        }
     }
 
     suspend fun deleteResellerFromServer(mobileNumber: String): Boolean = withContext(Dispatchers.IO) {

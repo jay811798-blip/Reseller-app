@@ -5,12 +5,12 @@ import org.json.JSONObject
 
 object CommissionHelper {
     private val COMMISSION_KEYS = listOf(
+        "commission",
         "commissionPercent",
+        "commissionRate",
         "discountPercent",
         "commission_rate",
-        "discount",
-        "commission",
-        "commissionRate"
+        "discount"
     )
 
     /**

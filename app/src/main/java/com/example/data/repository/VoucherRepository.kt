@@ -1126,26 +1126,20 @@ private fun syncBarangayToRelay(
     suspend fun updateResellerCommission(
         resellerId: Long,
         commissionRate: Double
-    ): AuthResult<Unit> = withContext(Dispatchers.IO) {
+    ): AuthResult<ResellerEntity> = withContext(Dispatchers.IO) {
         if (commissionRate < 0.0 || commissionRate > 100.0) {
             return@withContext AuthResult.Error("Commission rate must be between 0% and 100%.")
         }
         val rounded = roundCurrency(commissionRate)
         val existing = resellerDao.getById(resellerId)
             ?: return@withContext AuthResult.Error("Reseller account not found.")
-        val updated = resellerDao.updateCommissionRate(resellerId, rounded)
-        if (updated == 0) {
-            return@withContext AuthResult.Error("Reseller account not found.")
+        val result = relaySync.updateResellerCommissionOnServer(existing.mobileNumber, rounded)
+        if (!result.ok || result.reseller == null) {
+            return@withContext AuthResult.Error(
+                result.errorMessage ?: "Failed to save commission on relay server."
+            )
         }
-        val serverUpdated = runCatching {
-            relaySync.updateResellerCommissionOnServer(existing.mobileNumber, rounded)
-        }.getOrNull()
-        if (serverUpdated == null) {
-            resellerDao.getById(resellerId)?.let { reseller ->
-                runCatching { relaySync.pushResellerToServer(reseller) }
-            }
-        }
-        AuthResult.Success(Unit)
+        AuthResult.Success(result.reseller)
     }
 
     suspend fun deleteReseller(resellerId: Long): AuthResult<ResellerEntity> =
