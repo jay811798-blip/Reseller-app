@@ -121,6 +121,7 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.PendingOrangeContainer
 import com.example.ui.theme.PendingOrangeContent
 import com.example.util.BluetoothPrinterDevice
+import com.example.util.CommissionHelper
 import com.example.util.StorageHelper
 import com.example.util.ThermalPaperWidth
 import java.io.File
@@ -1909,4 +1910,4 @@ private fun formatPeso(amount: Double): String =
     "₱${"%,.2f".format(Locale.US, amount)}"
 
 private fun formatPercent(percent: Double): String =
-    if (percent % 1.0 == 0.0) percent.toInt().toString() else "%.1f".format(Locale.US, percent)
+    CommissionHelper.formatPercent(percent)

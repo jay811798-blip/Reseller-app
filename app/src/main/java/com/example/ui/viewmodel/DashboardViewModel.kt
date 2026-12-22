@@ -15,6 +15,7 @@ import com.example.data.repository.CartItemRequest
 import com.example.data.repository.PromoDraft
 import com.example.data.repository.VoucherRepository
 import com.example.util.BluetoothPrinterDevice
+import com.example.util.CommissionHelper
 import com.example.util.EscPosThermalPrinter
 import com.example.util.StorageHelper
 import com.example.util.ThermalPaperWidth
@@ -120,8 +121,20 @@ class DashboardViewModel(
                 }
             }.collect { (reseller, orders) ->
                 _uiState.update { state ->
+                    val mergedReseller = when {
+                        reseller == null -> state.currentReseller?.takeIf { activeResellerId.value != null }
+                        state.currentReseller != null && state.currentReseller.id == reseller.id ->
+                            reseller.copy(
+                                commissionRate = CommissionHelper.mergeCommission(
+                                    existing = state.currentReseller.commissionRate,
+                                    incoming = reseller.commissionRate,
+                                    allowExplicitZero = false
+                                )
+                            )
+                        else -> reseller
+                    }
                     state.copy(
-                        currentReseller = reseller,
+                        currentReseller = mergedReseller,
                         resellerOrders = orders
                     )
                 }
@@ -286,9 +299,20 @@ class DashboardViewModel(
             result.fold(
                 onSuccess = { fetched ->
                     _uiState.update { state ->
+                        val baseReseller = fetched.syncedReseller ?: state.currentReseller ?: target
+                        val existingRate = state.currentReseller?.commissionRate?.takeIf { it > 0.0 }
+                            ?: target.commissionRate
+                        val mergedReseller = baseReseller.copy(
+                            commissionRate = CommissionHelper.mergeCommission(
+                                existing = existingRate,
+                                incoming = baseReseller.commissionRate,
+                                allowExplicitZero = false
+                            )
+                        )
                         state.copy(
                             isSyncing = false,
                             isLoadingProfiles = false,
+                            currentReseller = mergedReseller,
                             resellerProfiles = if (fetched.reachedServer) fetched.profiles else emptyList(),
                             profilesLoadError = if (!fetched.reachedServer) {
                                 fetched.errorMessage ?: "Unable to load latest ticket prices. Check your connection and tap Retry."
@@ -344,8 +368,19 @@ class DashboardViewModel(
                 profilesResult.fold(
                     onSuccess = { fetched ->
                         _uiState.update { state ->
+                            val baseReseller = fetched.syncedReseller ?: state.currentReseller ?: target
+                            val existingRate = state.currentReseller?.commissionRate?.takeIf { it > 0.0 }
+                                ?: target.commissionRate
+                            val mergedReseller = baseReseller.copy(
+                                commissionRate = CommissionHelper.mergeCommission(
+                                    existing = existingRate,
+                                    incoming = baseReseller.commissionRate,
+                                    allowExplicitZero = false
+                                )
+                            )
                             state.copy(
                                 isLoadingProfiles = false,
+                                currentReseller = mergedReseller,
                                 resellerProfiles = if (fetched.reachedServer) fetched.profiles else emptyList(),
                                 profilesLoadError = if (!fetched.reachedServer) {
                                     fetched.errorMessage ?: "Unable to load latest ticket prices. Check your connection and tap Retry."
@@ -374,9 +409,18 @@ class DashboardViewModel(
             result.fold(
                 onSuccess = { (refreshed, summary) ->
                     _uiState.update { state ->
+                        val existingRate = state.currentReseller?.commissionRate?.takeIf { it > 0.0 }
+                            ?: target.commissionRate
+                        val safeReseller = refreshed.copy(
+                            commissionRate = CommissionHelper.mergeCommission(
+                                existing = existingRate,
+                                incoming = refreshed.commissionRate,
+                                allowExplicitZero = false
+                            )
+                        )
                         state.copy(
                             isSyncing = false,
-                            currentReseller = refreshed,
+                            currentReseller = safeReseller,
                             resellerFeedbackMessage = if (showFeedback) {
                                 if (summary.reachedServer) {
                                     "Restored ${summary.ordersSynced} orders and latest promo rates."

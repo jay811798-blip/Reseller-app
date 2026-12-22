@@ -60,6 +60,7 @@ import com.example.ui.components.MobileNumberField
 import com.example.ui.components.PasswordField
 import com.example.ui.components.StatusBanner
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.util.CommissionHelper
 
 @Composable
 fun ResellerAccountTab(
@@ -87,8 +88,7 @@ fun ResellerAccountTab(
     var showEditPasswordDialog by rememberSaveable { mutableStateOf(false) }
 
     val commissionLabel = remember(reseller?.commissionRate) {
-        val rate = reseller?.commissionRate ?: 0.0
-        if (rate % 1.0 == 0.0) "${rate.toInt()}%" else "${"%.1f".format(rate)}%"
+        "${CommissionHelper.formatPercent(reseller?.commissionRate ?: 0.0)}%"
     }
 
     Column(

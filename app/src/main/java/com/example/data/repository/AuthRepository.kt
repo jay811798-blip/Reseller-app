@@ -9,6 +9,7 @@ import com.example.data.local.entity.ActivationCodeEntity
 import com.example.data.local.entity.AdminEntity
 import com.example.data.local.entity.ResellerEntity
 import com.example.security.PasswordHasher
+import com.example.util.CommissionHelper
 import java.security.MessageDigest
 import java.security.SecureRandom
 import kotlinx.coroutines.Dispatchers
@@ -649,11 +650,7 @@ suspend fun loginReseller(
                 ?.takeIf { it.isNotBlank() }
             ?: normalizedNumber
 
-        val commissionRate = if (resellerJson != null && resellerJson.has("commissionRate") && !resellerJson.isNull("commissionRate")) {
-            resellerJson.optDouble("commissionRate", 0.0)
-        } else {
-            null
-        }
+        val parsedCommission = CommissionHelper.parseCommission(resellerJson)
         val originBarangay = resellerJson?.optString("barangay")
             ?.ifBlank { resellerJson.optString("originBarangay") }
             .orEmpty()
@@ -665,7 +662,11 @@ suspend fun loginReseller(
             val updated = existing.copy(
                 fullName = fullName,
                 passwordHash = passwordHash,
-                commissionRate = commissionRate ?: existing.commissionRate,
+                commissionRate = CommissionHelper.mergeCommission(
+                    existing = existing.commissionRate,
+                    incoming = parsedCommission,
+                    allowExplicitZero = false
+                ),
                 barangayId = matchedBarangay?.id ?: existing.barangayId,
                 originBarangay = matchedBarangay?.originLabel ?: originBarangay.ifBlank { existing.originBarangay }
             )
@@ -676,7 +677,11 @@ suspend fun loginReseller(
                 fullName = fullName,
                 mobileNumber = normalizedNumber,
                 passwordHash = passwordHash,
-                commissionRate = commissionRate ?: 0.0,
+                commissionRate = CommissionHelper.mergeCommission(
+                    existing = null,
+                    incoming = parsedCommission,
+                    allowExplicitZero = false
+                ),
                 barangayId = matchedBarangay?.id,
                 originBarangay = matchedBarangay?.originLabel ?: originBarangay,
                 createdAt = System.currentTimeMillis()

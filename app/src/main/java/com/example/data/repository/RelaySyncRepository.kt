@@ -11,6 +11,7 @@ import com.example.data.local.entity.OrderLineItem
 import com.example.data.local.entity.ResellerEntity
 import com.example.data.local.entity.TicketPromoEntity
 import com.example.data.local.entity.VoucherOrderEntity
+import com.example.util.CommissionHelper
 import com.example.util.StorageHelper
 import java.io.File
 import java.net.URLEncoder
@@ -43,6 +44,7 @@ data class RelaySyncSummary(
 data class ResellerProfilesFetchResult(
     val profiles: List<TicketPromoEntity> = emptyList(),
     val matchedBarangay: BarangayEntity? = null,
+    val syncedReseller: ResellerEntity? = null,
     val reachedServer: Boolean = false,
     val errorMessage: String? = null
 )
@@ -168,7 +170,18 @@ class RelaySyncRepository(
                 val (resellerCount, resReached) = hydrateResellers()
                 if (resReached) reached = true
 
-                val refreshed = resellerDao.findByMobileNumber(reseller.mobileNumber) ?: reseller
+                val matchedReseller = findResellerByMobile(reseller.mobileNumber) ?: reseller
+                val protectedCommission = CommissionHelper.mergeCommission(
+                    existing = reseller.commissionRate,
+                    incoming = matchedReseller.commissionRate
+                )
+                val refreshed = if (matchedReseller.commissionRate != protectedCommission) {
+                    matchedReseller.copy(commissionRate = protectedCommission).also {
+                        resellerDao.updateReseller(it)
+                    }
+                } else {
+                    matchedReseller
+                }
                 val (orderCount, orderReached) = hydrateOrdersForReseller(
                     mobile = refreshed.mobileNumber,
                     localReseller = refreshed
@@ -198,16 +211,25 @@ class RelaySyncRepository(
                     return@withLock ResellerProfilesFetchResult(
                         profiles = emptyList(),
                         matchedBarangay = null,
+                        syncedReseller = reseller,
                         reachedServer = false,
                         errorMessage = "Unable to load latest ticket prices. Check your connection and tap Retry."
                     )
                 }
 
-                // Refresh reseller record if barangay assignment was missing locally
-                var latestReseller = resellerDao.findByMobileNumber(reseller.mobileNumber) ?: reseller
-                if (latestReseller.originBarangay.isBlank() && latestReseller.barangayId == null) {
-                    hydrateResellers()
-                    latestReseller = resellerDao.findByMobileNumber(reseller.mobileNumber) ?: latestReseller
+                // Always merge the matching reseller from GET /api/resellers so commission/barangay stay in sync
+                hydrateResellers()
+                val fetchedReseller = findResellerByMobile(reseller.mobileNumber) ?: reseller
+                val protectedCommission = CommissionHelper.mergeCommission(
+                    existing = reseller.commissionRate,
+                    incoming = fetchedReseller.commissionRate
+                )
+                var latestReseller = if (fetchedReseller.commissionRate != protectedCommission) {
+                    fetchedReseller.copy(commissionRate = protectedCommission).also {
+                        resellerDao.updateReseller(it)
+                    }
+                } else {
+                    fetchedReseller
                 }
 
                 val matchedBarangay = resolveBarangayForReseller(latestReseller)
@@ -222,18 +244,18 @@ class RelaySyncRepository(
                     return@withLock ResellerProfilesFetchResult(
                         profiles = emptyList(),
                         matchedBarangay = null,
+                        syncedReseller = latestReseller,
                         reachedServer = true,
                         errorMessage = msg
                     )
                 }
 
                 if (latestReseller.barangayId != matchedBarangay.id || latestReseller.originBarangay.isBlank()) {
-                    resellerDao.updateReseller(
-                        latestReseller.copy(
-                            barangayId = matchedBarangay.id,
-                            originBarangay = matchedBarangay.originLabel.ifBlank { matchedBarangay.name }
-                        )
+                    latestReseller = latestReseller.copy(
+                        barangayId = matchedBarangay.id,
+                        originBarangay = matchedBarangay.originLabel.ifBlank { matchedBarangay.name }
                     )
+                    resellerDao.updateReseller(latestReseller)
                 }
 
                 // Only emit server-confirmed profiles for this barangay — never hardcoded defaults
@@ -246,6 +268,7 @@ class RelaySyncRepository(
                 ResellerProfilesFetchResult(
                     profiles = serverPromos,
                     matchedBarangay = matchedBarangay,
+                    syncedReseller = latestReseller,
                     reachedServer = true,
                     errorMessage = null
                 )
@@ -457,10 +480,14 @@ class RelaySyncRepository(
                 existing != null && existing.fullName.isNotBlank() -> existing.fullName
                 else -> remoteName.ifBlank { returnedMobile }
             }
-            val parsedCommission = parseNormalizedCommission(r) ?: commission
+            val parsedCommission = parseNormalizedCommission(r)
             val barangayName = r.optString("barangay").ifBlank { r.optString("originBarangay") }.trim()
             val barangay = if (barangayName.isNotBlank()) findBarangayLocal("", barangayName) else null
-            val safeCommission = parsedCommission.coerceIn(0.0, 100.0)
+            val safeCommission = CommissionHelper.mergeCommission(
+                existing = existing?.commissionRate,
+                incoming = parsedCommission ?: commission,
+                allowExplicitZero = true
+            )
             if (existing != null) {
                 val updated = existing.copy(
                     fullName = mergedName,
@@ -649,10 +676,11 @@ class RelaySyncRepository(
                     else -> remoteName.ifBlank { mobile }
                 }
                 val parsedCommission = parseNormalizedCommission(r)
-                val mergedCommission = when {
-                    parsedCommission != null -> parsedCommission.coerceIn(0.0, 100.0)
-                    else -> existing?.commissionRate ?: 0.0
-                }
+                val mergedCommission = CommissionHelper.mergeCommission(
+                    existing = existing?.commissionRate,
+                    incoming = parsedCommission,
+                    allowExplicitZero = false
+                )
                 val remoteHash = r.optString("passwordHash").ifBlank { existing?.passwordHash.orEmpty() }
                 if (existing != null) {
                     resellerDao.updateReseller(
@@ -721,9 +749,7 @@ class RelaySyncRepository(
         raw.filter { it.isDigit() }
 
     private fun parseNormalizedCommission(obj: JSONObject): Double? =
-        optFiniteDouble(obj, "commission")
-            ?: optFiniteDouble(obj, "commissionPercent")
-            ?: optFiniteDouble(obj, "commissionRate")
+        CommissionHelper.parseCommission(obj)
 
     private fun extractPromoArray(item: JSONObject, barangayId: Long): List<TicketPromoEntity>? {
         val profilesArr = item.optJSONArray("profiles")
