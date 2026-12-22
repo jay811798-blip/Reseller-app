@@ -248,7 +248,7 @@ fun HotspotVoucherNavHost(
         ) { backStackEntry ->
             val barangayId = backStackEntry.arguments?.getLong("barangayId") ?: 0L
             LaunchedEffect(barangayId) {
-                dashboardViewModel.refreshBarangaysFromServer(showFeedback = false)
+                dashboardViewModel.refreshBarangayDetailFromServer(showFeedback = false)
             }
             val barangay = remember(dashboardState.allBarangays, barangayId) {
                 dashboardState.allBarangays.firstOrNull { it.id == barangayId }
@@ -256,8 +256,18 @@ fun HotspotVoucherNavHost(
             val barangayPromos = remember(dashboardState.allPromos, barangayId) {
                 dashboardState.allPromos.filter { it.barangayId == barangayId }
             }
-            val barangayResellers = remember(dashboardState.allResellers, barangayId) {
-                dashboardState.allResellers.filter { it.barangayId == barangayId }
+            val barangayResellers = remember(dashboardState.allResellers, barangayId, barangay) {
+                val matchKeys = buildSet {
+                    barangay?.name?.trim()?.lowercase()?.replace(Regex("[^a-z0-9]"), "")
+                        ?.takeIf { it.isNotEmpty() }?.let { add(it) }
+                    barangay?.originLabel?.trim()?.lowercase()?.replace(Regex("[^a-z0-9]"), "")
+                        ?.takeIf { it.isNotEmpty() }?.let { add(it) }
+                }
+                dashboardState.allResellers.filter { r ->
+                    if (r.barangayId == barangayId) return@filter true
+                    val originKey = r.originBarangay.trim().lowercase().replace(Regex("[^a-z0-9]"), "")
+                    originKey.isNotEmpty() && originKey in matchKeys
+                }
             }
             val barangayOrders = remember(dashboardState.allOrders, barangayId) {
                 dashboardState.allOrders.filter { it.barangayId == barangayId }
@@ -281,6 +291,7 @@ fun HotspotVoucherNavHost(
                 activationCodeSuccess = authState.activationCodeActionSuccess,
                 onBackClick = {
                     dashboardViewModel.clearAdminFeedback()
+                    dashboardViewModel.clearDeleteBarangayError()
                     authViewModel.clearActivationCodeMessages()
                     navController.popBackStack()
                 },
@@ -350,7 +361,19 @@ fun HotspotVoucherNavHost(
                 },
                 isSyncing = dashboardState.isSyncing,
                 onRefreshClick = {
-                    dashboardViewModel.refreshBarangaysFromServer(showFeedback = true)
+                    dashboardViewModel.refreshBarangayDetailFromServer(showFeedback = true)
+                },
+                remoteBarangayKey = barangay?.let { dashboardViewModel.getRemoteBarangayKey(it) }.orEmpty(),
+                isDeletingBarangay = dashboardState.isDeletingBarangay,
+                deleteBarangayError = dashboardState.deleteBarangayError,
+                onDeleteBarangay = { id, onDone ->
+                    dashboardViewModel.deleteBarangay(id) {
+                        onDone()
+                        navController.popBackStack()
+                    }
+                },
+                onClearDeleteBarangayError = {
+                    dashboardViewModel.clearDeleteBarangayError()
                 }
             )
         }

@@ -71,7 +71,9 @@ data class DashboardUiState(
     val isLoadingProfiles: Boolean = true,
     val profilesLoadError: String? = null,
     val approvingOrderIds: Set<Long> = emptySet(),
-    val orderDraft: OrderDraftState = OrderDraftState()
+    val orderDraft: OrderDraftState = OrderDraftState(),
+    val isDeletingBarangay: Boolean = false,
+    val deleteBarangayError: String? = null
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -488,6 +490,32 @@ class DashboardViewModel(
                     }
                 }
             )
+        }
+    }
+
+    fun refreshBarangayDetailFromServer(showFeedback: Boolean = false) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncing = true) }
+            val brResult = runCatching { repository.hydrateBarangaysOnly() }
+            val resResult = runCatching { repository.hydrateResellersOnly() }
+            val (barangays, promos, brReached) = brResult.getOrDefault(Triple(0, 0, false))
+            val (_, resReached) = resResult.getOrDefault(0 to false)
+            val reached = brReached || resReached
+            _uiState.update { state ->
+                state.copy(
+                    isSyncing = false,
+                    adminFeedbackMessage = if (showFeedback) {
+                        if (brReached) {
+                            "Synced $barangays barangays and $promos profiles from server."
+                        } else if (reached) {
+                            "Synced resellers; could not refresh barangay profiles."
+                        } else {
+                            "Offline — showing cached local profiles."
+                        }
+                    } else state.adminFeedbackMessage,
+                    adminFeedbackIsError = if (showFeedback) !brReached else state.adminFeedbackIsError
+                )
+            }
         }
     }
 
@@ -1179,6 +1207,67 @@ class DashboardViewModel(
                             adminFeedbackMessage = result.message,
                             adminFeedbackIsError = true
                         )
+                    }
+                }
+            }
+        }
+    }
+
+    fun getRemoteBarangayKey(barangay: BarangayEntity): String =
+        repository.getRemoteBarangayKey(barangay)
+
+    fun clearDeleteBarangayError() {
+        _uiState.update { it.copy(deleteBarangayError = null) }
+    }
+
+    fun deleteBarangay(
+        barangayId: Long,
+        onSuccess: () -> Unit = {}
+    ) {
+        if (_uiState.value.isDeletingBarangay) return
+        _uiState.update {
+            it.copy(
+                isDeletingBarangay = true,
+                isBusy = true,
+                deleteBarangayError = null,
+                adminFeedbackMessage = null,
+                adminFeedbackIsError = false
+            )
+        }
+        viewModelScope.launch {
+            try {
+                when (val result = repository.deleteBarangay(barangayId)) {
+                    is AuthResult.Success -> {
+                        val removed = result.data
+                        _uiState.update {
+                            it.copy(
+                                isDeletingBarangay = false,
+                                isBusy = false,
+                                deleteBarangayError = null,
+                                adminFeedbackMessage = "Deleted barangay ${removed.name} from relay server.",
+                                adminFeedbackIsError = false
+                            )
+                        }
+                        onSuccess()
+                    }
+                    is AuthResult.Error -> {
+                        _uiState.update {
+                            it.copy(
+                                isDeletingBarangay = false,
+                                isBusy = false,
+                                deleteBarangayError = result.message,
+                                adminFeedbackMessage = result.message,
+                                adminFeedbackIsError = true
+                            )
+                        }
+                    }
+                }
+            } finally {
+                _uiState.update {
+                    if (it.isDeletingBarangay) {
+                        it.copy(isDeletingBarangay = false, isBusy = false)
+                    } else {
+                        it
                     }
                 }
             }

@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.WifiFind
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -176,6 +177,11 @@ fun AdminBarangayDetailScreen(
     onClearMessages: () -> Unit,
     isSyncing: Boolean = false,
     onRefreshClick: () -> Unit = {},
+    remoteBarangayKey: String = "",
+    isDeletingBarangay: Boolean = false,
+    deleteBarangayError: String? = null,
+    onDeleteBarangay: (barangayId: Long, onDone: () -> Unit) -> Unit = { _, _ -> },
+    onClearDeleteBarangayError: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val clipboardManager = LocalClipboardManager.current
@@ -183,6 +189,7 @@ fun AdminBarangayDetailScreen(
     var resellerToRemove by remember { mutableStateOf<ResellerEntity?>(null) }
     var editingPromo by remember { mutableStateOf<TicketPromoEntity?>(null) }
     var showPromoDialog by rememberSaveable { mutableStateOf(false) }
+    var showDeleteBarangayDialog by rememberSaveable { mutableStateOf(false) }
 
     if (barangay == null) {
         Scaffold(
@@ -712,6 +719,81 @@ fun AdminBarangayDetailScreen(
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("Save Router Settings")
                         }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+
+                        val activeResellersCount = barangayResellers.size
+                        val hasActiveResellers = activeResellersCount > 0
+                        if (hasActiveResellers) {
+                            Surface(
+                                color = ErrorContainerDark.copy(alpha = 0.55f),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("delete_barangay_active_resellers_warning")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.Top,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.padding(12.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.WarningAmber,
+                                        contentDescription = null,
+                                        tint = ErrorRedDark,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "Cannot delete barangay while $activeResellersCount active ${if (activeResellersCount == 1) "reseller is" else "resellers are"} assigned. Reassign or deactivate them first.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = ErrorRedDark,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                onClearDeleteBarangayError()
+                                showDeleteBarangayDialog = true
+                            },
+                            enabled = !isBusy && !isDeletingBarangay && !hasActiveResellers,
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = MaterialTheme.colorScheme.error
+                            ),
+                            border = BorderStroke(
+                                1.dp,
+                                if (hasActiveResellers) {
+                                    MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                                } else {
+                                    MaterialTheme.colorScheme.error.copy(alpha = 0.65f)
+                                }
+                            ),
+                            shape = MaterialTheme.shapes.medium,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("delete_barangay_button")
+                        ) {
+                            if (isDeletingBarangay) {
+                                CircularProgressIndicator(
+                                    color = MaterialTheme.colorScheme.error,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Deleting...")
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Delete Barangay")
+                            }
+                        }
                     }
                 }
 
@@ -1211,6 +1293,188 @@ fun AdminBarangayDetailScreen(
                     barangay.id
                 ) {
                     showPromoDialog = false
+                }
+            }
+        )
+    }
+
+    if (showDeleteBarangayDialog) {
+        val displayKey = remoteBarangayKey.ifBlank { barangay.name }
+        val activeResellersCount = barangayResellers.size
+        val hasActiveResellers = activeResellersCount > 0
+        val isPrimaryNode = barangay.name.trim().equals("masaga", ignoreCase = true) ||
+            displayKey.trim().equals("masaga", ignoreCase = true)
+        val isActiveOrPrimary = isOnline || isPrimaryNode
+
+        AlertDialog(
+            onDismissRequest = {
+                if (!isDeletingBarangay) {
+                    onClearDeleteBarangayError()
+                    showDeleteBarangayDialog = false
+                }
+            },
+            title = {
+                Text("Delete \"${barangay.name}\"?")
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "This will permanently delete this barangay from the relay server and remove it from the local list.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.padding(12.dp)
+                        ) {
+                            Text(
+                                text = "Name: ${barangay.name}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Server ID / Key: $displayKey",
+                                fontFamily = JetBrainsMonoFontFamily,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Text(
+                                text = "Router Host / IP: ${barangay.remoteHostPort.ifBlank { "Not configured" }}",
+                                fontFamily = JetBrainsMonoFontFamily,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
+
+                    if (isActiveOrPrimary) {
+                        Surface(
+                            color = ErrorContainerDark.copy(alpha = 0.6f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("delete_barangay_active_warning")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.padding(12.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.WarningAmber,
+                                    contentDescription = null,
+                                    tint = ErrorRedDark,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = buildString {
+                                        if (isPrimaryNode && isOnline) {
+                                            append("Warning: \"${barangay.name}\" is an active ONLINE primary node. ")
+                                        } else if (isPrimaryNode) {
+                                            append("Warning: \"${barangay.name}\" appears to be a primary node. ")
+                                        } else {
+                                            append("Warning: This barangay is currently ONLINE and active. ")
+                                        }
+                                        append("Deleting it will disconnect its router settings and profiles for resellers.")
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ErrorRedDark,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+
+                    if (hasActiveResellers) {
+                        Surface(
+                            color = ErrorContainerDark.copy(alpha = 0.7f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("delete_barangay_dialog_resellers_blocked")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.padding(12.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.WarningAmber,
+                                    contentDescription = null,
+                                    tint = ErrorRedDark,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "Cannot delete barangay while $activeResellersCount active ${if (activeResellersCount == 1) "reseller is" else "resellers are"} assigned. Reassign or deactivate them first.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ErrorRedDark,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+
+                    if (!deleteBarangayError.isNullOrBlank()) {
+                        Surface(
+                            color = ErrorContainerDark.copy(alpha = 0.75f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("delete_barangay_error_banner")
+                        ) {
+                            Text(
+                                text = deleteBarangayError,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ErrorRedDark,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteBarangay(barangay.id) {
+                            showDeleteBarangayDialog = false
+                        }
+                    },
+                    enabled = !isDeletingBarangay && !hasActiveResellers,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("confirm_delete_barangay_button")
+                ) {
+                    if (isDeletingBarangay) {
+                        CircularProgressIndicator(
+                            color = MaterialTheme.colorScheme.onError,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Deleting...")
+                    } else {
+                        Text("Delete Barangay")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        onClearDeleteBarangayError()
+                        showDeleteBarangayDialog = false
+                    },
+                    enabled = !isDeletingBarangay,
+                    modifier = Modifier.minimumInteractiveComponentSize()
+                ) {
+                    Text("Cancel")
                 }
             }
         )

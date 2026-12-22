@@ -52,6 +52,9 @@ interface TicketPromoDao {
     @Query("DELETE FROM ticket_promos WHERE id = :id")
     suspend fun deletePromoById(id: Long)
 
+    @Query("DELETE FROM ticket_promos WHERE barangayId = :barangayId")
+    suspend fun deletePromosForBarangay(barangayId: Long)
+
     @Query(
         """
         UPDATE ticket_promos

@@ -18,6 +18,7 @@ import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -60,6 +61,15 @@ data class RemoteAdminState(
         get() = hasPassword || password.isNotEmpty()
 }
 
+data class ServerDeleteResult(
+    val ok: Boolean,
+    val httpCode: Int = 0,
+    val errorMessage: String? = null,
+    val activeCount: Int? = null
+) {
+    val isConflict: Boolean get() = httpCode == 409
+}
+
 class RelaySyncRepository(
     private val database: AppDatabase,
     relayBaseUrl: String = ""
@@ -82,6 +92,15 @@ class RelaySyncRepository(
     @Volatile
     var lastRemotePromoBarangayIds: Set<Long> = emptySet()
         private set
+
+    private val remoteBarangayIdsByKey = ConcurrentHashMap<String, String>()
+
+    fun getRemoteBarangayKey(barangay: BarangayEntity): String {
+        val normName = normalizeBarangayKey(barangay.name)
+        val tracked = remoteBarangayIdsByKey[normName]?.trim()
+        if (!tracked.isNullOrEmpty()) return tracked
+        return barangay.name.trim()
+    }
 
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
@@ -430,6 +449,11 @@ class RelaySyncRepository(
             runCatching {
                 val root = JSONObject(resp.second)
                 val returnedBarangay = root.optJSONObject("barangay") ?: root
+                val returnedId = returnedBarangay.optString("id").trim()
+                val returnedName = returnedBarangay.optString("name").trim().ifBlank { barangay.name.trim() }
+                if (returnedId.isNotEmpty() && returnedName.isNotEmpty()) {
+                    remoteBarangayIdsByKey[normalizeBarangayKey(returnedName)] = returnedId
+                }
                 val returnedProfiles = extractPromoArray(returnedBarangay, barangay.id)
                 val hasCustomFlag = returnedBarangay.optBoolean("hasCustomPromos", false) ||
                     returnedBarangay.optBoolean("promosSynced", false) ||
@@ -522,12 +546,103 @@ class RelaySyncRepository(
         resp != null && resp.first in 200..299
     }
 
-    suspend fun deleteBarangayFromServer(barangayName: String): Boolean = withContext(Dispatchers.IO) {
-        val cleanName = barangayName.trim()
-        if (cleanName.isEmpty()) return@withContext false
-        val encoded = URLEncoder.encode(cleanName, "UTF-8").replace("+", "%20")
+    suspend fun countActiveResellersForBarangay(
+        barangay: BarangayEntity,
+        remoteKey: String
+    ): Pair<Int, Boolean> = withContext(Dispatchers.IO) {
+        val resp = httpRequest("GET", "/api/resellers") ?: return@withContext 0 to false
+        if (resp.first !in 200..299 || resp.second.isBlank()) return@withContext 0 to false
+        return@withContext runCatching {
+            val trimmed = resp.second.trim()
+            val arr = if (trimmed.startsWith("[")) {
+                JSONArray(trimmed)
+            } else {
+                val root = JSONObject(trimmed)
+                if (!root.optBoolean("ok", true)) return@runCatching 0 to false
+                root.optJSONArray("resellers") ?: return@runCatching 0 to true
+            }
+            val matchKeys = buildSet {
+                normalizeBarangayKey(remoteKey).takeIf { it.isNotEmpty() }?.let { add(it) }
+                normalizeBarangayKey(barangay.name).takeIf { it.isNotEmpty() }?.let { add(it) }
+                normalizeBarangayKey(barangay.originLabel).takeIf { it.isNotEmpty() }?.let { add(it) }
+            }
+            var activeCount = 0
+            for (i in 0 until arr.length()) {
+                val r = arr.optJSONObject(i) ?: continue
+                if (!isServerResellerActive(r)) continue
+                val assignedRaw = listOf(
+                    r.optString("barangay"),
+                    r.optString("originBarangay"),
+                    r.optString("barangayId")
+                ).map { normalizeBarangayKey(it) }.filter { it.isNotEmpty() }
+                if (assignedRaw.any { it in matchKeys }) {
+                    activeCount++
+                }
+            }
+            activeCount to true
+        }.getOrDefault(0 to false)
+    }
+
+    private fun isServerResellerActive(obj: JSONObject): Boolean {
+        if (obj.has("isActive") && !obj.isNull("isActive") && !obj.optBoolean("isActive", true)) {
+            return false
+        }
+        if (obj.has("active") && !obj.isNull("active") && !obj.optBoolean("active", true)) {
+            return false
+        }
+        if (obj.has("disabled") && !obj.isNull("disabled") && obj.optBoolean("disabled", false)) {
+            return false
+        }
+        val status = obj.optString("status").trim().lowercase(Locale.US)
+        if (status in setOf("inactive", "deactivated", "disabled", "suspended", "deleted")) {
+            return false
+        }
+        return true
+    }
+
+    suspend fun deleteBarangayFromServer(barangayKey: String): ServerDeleteResult = withContext(Dispatchers.IO) {
+        val cleanKey = barangayKey.trim()
+        if (cleanKey.isEmpty()) {
+            return@withContext ServerDeleteResult(ok = false, errorMessage = "Missing barangay identifier.")
+        }
+        val encoded = URLEncoder.encode(cleanKey, "UTF-8").replace("+", "%20")
         val resp = httpRequest("DELETE", "/api/barangays/$encoded")
-        resp != null && resp.first in 200..299
+            ?: return@withContext ServerDeleteResult(
+                ok = false,
+                errorMessage = "Could not reach relay server. Check your connection and try again."
+            )
+        val (code, body) = resp
+        val parsed = runCatching { if (body.isNotBlank()) JSONObject(body) else null }.getOrNull()
+        val serverOk = parsed?.optBoolean("ok", code in 200..299) ?: (code in 200..299)
+        if (code in 200..299 && serverOk) {
+            ServerDeleteResult(ok = true, httpCode = code)
+        } else {
+            val activeCount = parsed?.let { obj ->
+                when {
+                    obj.has("activeCount") && !obj.isNull("activeCount") -> obj.optInt("activeCount", -1)
+                    obj.has("activeResellersCount") && !obj.isNull("activeResellersCount") -> obj.optInt("activeResellersCount", -1)
+                    else -> -1
+                }
+            }?.takeIf { it >= 0 }
+            val rawError = parsed?.optString("error")?.trim().takeUnless { it.isNullOrEmpty() }
+                ?: parsed?.optString("message")?.trim().takeUnless { it.isNullOrEmpty() }
+            val formattedError = if (code == 409) {
+                val base = rawError ?: "Barangay has active resellers"
+                if (activeCount != null && activeCount > 0) {
+                    "Cannot delete barangay: $base ($activeCount active ${if (activeCount == 1) "reseller" else "resellers"} assigned). Reassign or deactivate them first."
+                } else {
+                    "Cannot delete barangay: $base. Reassign or deactivate active resellers first."
+                }
+            } else {
+                rawError ?: "Relay server rejected delete (HTTP $code)."
+            }
+            ServerDeleteResult(
+                ok = false,
+                httpCode = code,
+                errorMessage = formattedError,
+                activeCount = activeCount
+            )
+        }
     }
 
     suspend fun pushActivationCodesToServer(codes: List<ActivationCodeEntity>) =
@@ -588,15 +703,20 @@ class RelaySyncRepository(
         return runCatching {
             val root = JSONObject(resp.second)
             if (!root.optBoolean("ok", true)) return@runCatching Triple(0, 0, false)
-            val arr = root.optJSONArray("barangays") ?: return@runCatching Triple(0, 0, true)
+            val arr = root.optJSONArray("barangays") ?: return@runCatching Triple(0, 0, false)
             var barangayCount = 0
             var promoCount = 0
+            val serverBarangayIds = mutableSetOf<Long>()
             val syncedPromoBarangayIds = mutableSetOf<Long>()
+            val freshRemoteIdMap = mutableMapOf<String, String>()
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
                 val remoteId = item.optString("id").trim()
                 val name = item.optString("name").trim()
                 if (name.isEmpty()) continue
+                if (remoteId.isNotEmpty()) {
+                    freshRemoteIdMap[normalizeBarangayKey(name)] = remoteId
+                }
                 val local = findBarangayLocal(remoteId, name)
                 val remotePass = item.optString("apiPassword", "")
                 val finalPass = remotePass.ifBlank { local?.apiPassword.orEmpty() }
@@ -626,6 +746,7 @@ class RelaySyncRepository(
                 } else {
                     barangayDao.insertBarangay(entity.copy(id = 0L))
                 }
+                serverBarangayIds.add(barangayId)
                 barangayCount++
 
                 val parsedRemotePromos = extractPromoArray(item, barangayId)
@@ -634,9 +755,16 @@ class RelaySyncRepository(
                     promoCount += reconcileBarangayPromos(barangayId, parsedRemotePromos)
                 }
             }
-            if (syncedPromoBarangayIds.isNotEmpty()) {
-                lastRemotePromoBarangayIds = lastRemotePromoBarangayIds + syncedPromoBarangayIds
-            }
+            // Strict server replacement: delete any stale local barangays (and their promos) missing from the server response.
+            barangayDao.getAllBarangays()
+                .filter { it.id !in serverBarangayIds }
+                .forEach { stale ->
+                    ticketPromoDao.deletePromosForBarangay(stale.id)
+                    barangayDao.deleteBarangayById(stale.id)
+                }
+            remoteBarangayIdsByKey.clear()
+            remoteBarangayIdsByKey.putAll(freshRemoteIdMap)
+            lastRemotePromoBarangayIds = syncedPromoBarangayIds
             Triple(barangayCount, promoCount, true)
         }.getOrDefault(Triple(0, 0, false))
     }

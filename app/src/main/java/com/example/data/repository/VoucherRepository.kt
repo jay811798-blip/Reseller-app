@@ -213,15 +213,11 @@ class VoucherRepository(
                         adminSettingsDao.upsertSettings(settings)
                     }
                 }
-                // Always pull latest barangays/profiles and resellers from VPS relay on startup (cache-busted)
-                val (restoredCount, _, reached) = relaySync.hydrateBarangaysAndPromos()
+                // Always pull latest barangays/profiles and resellers from VPS relay on startup (cache-busted).
+                // Never seed or resurrect hardcoded default barangays after Clear Data / fresh install / relogin.
+                val (_, _, reached) = relaySync.hydrateBarangaysAndPromos()
                 runCatching { relaySync.hydrateResellers() }
-                if (barangayDao.getCount() == 0 && (!reached || restoredCount == 0)) {
-                    pullBarangaysFromRelay(forceMerge = false)
-                }
-
-                if (!settings.sampleBarangaysSeeded && barangayDao.getCount() == 0) {
-                    seedSampleBarangayEcosystem()
+                if (reached && !settings.sampleBarangaysSeeded) {
                     adminSettingsDao.upsertSettings(
                         settings.copy(
                             sampleBarangaysSeeded = true,
@@ -1170,21 +1166,43 @@ private fun syncBarangayToRelay(
             result
         }
 
+    fun getRemoteBarangayKey(barangay: BarangayEntity): String =
+        relaySync.getRemoteBarangayKey(barangay)
+
     suspend fun deleteBarangay(barangayId: Long): AuthResult<BarangayEntity> =
         withContext(Dispatchers.IO) {
-            val result = database.withTransaction {
-                val barangay = barangayDao.getBarangayById(barangayId)
-                    ?: return@withTransaction AuthResult.Error("Barangay not found.")
-                val deleted = barangayDao.deleteBarangayById(barangayId)
-                if (deleted == 0) {
-                    return@withTransaction AuthResult.Error("Failed to remove barangay.")
+            val barangay = barangayDao.getBarangayById(barangayId)
+                ?: return@withContext AuthResult.Error("Barangay not found.")
+            val remoteKey = relaySync.getRemoteBarangayKey(barangay)
+            val (activeResellersCount, resellersReached) = relaySync.countActiveResellersForBarangay(barangay, remoteKey)
+            if (!resellersReached) {
+                return@withContext AuthResult.Error(
+                    "Could not verify active resellers on the relay server. Check your connection and try again."
+                )
+            }
+            if (activeResellersCount > 0) {
+                runCatching { relaySync.hydrateResellers() }
+                val noun = if (activeResellersCount == 1) "reseller is" else "resellers are"
+                return@withContext AuthResult.Error(
+                    "Cannot delete barangay while $activeResellersCount active $noun assigned. Reassign or deactivate them first."
+                )
+            }
+            val deleteResult = relaySync.deleteBarangayFromServer(remoteKey)
+            if (!deleteResult.ok) {
+                if (deleteResult.isConflict) {
+                    runCatching { relaySync.hydrateResellers() }
                 }
-                AuthResult.Success(barangay)
+                return@withContext AuthResult.Error(
+                    deleteResult.errorMessage ?: "Failed to delete ${barangay.name} on the relay server."
+                )
             }
-            if (result is AuthResult.Success) {
-                runCatching { relaySync.deleteBarangayFromServer(result.data.name) }
+            val (_, _, reached) = relaySync.hydrateBarangaysAndPromos()
+            if (!reached) {
+                return@withContext AuthResult.Error(
+                    "Deleted ${barangay.name} on server, but failed to refresh the latest barangay list. Check your connection and try again."
+                )
             }
-            result
+            AuthResult.Success(barangay)
         }
 
     suspend fun submitOrder(
