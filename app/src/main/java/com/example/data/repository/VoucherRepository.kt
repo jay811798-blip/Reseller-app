@@ -155,6 +155,8 @@ class VoucherRepository(
 
     suspend fun hydrateResellersOnly(): Pair<Int, Boolean> = relaySync.hydrateResellers()
 
+    suspend fun hydrateGcashOnly(): Boolean = relaySync.hydrateGcashFromServer()
+
     suspend fun hydrateForReseller(reseller: ResellerEntity): Pair<ResellerEntity, RelaySyncSummary> =
         relaySync.hydrateForReseller(reseller)
 
@@ -196,8 +198,8 @@ class VoucherRepository(
                 if (settings == null) {
                     settings = AdminSettingsEntity(
                         id = 1,
-                        gcashAccountName = "SanRamon Hotspot Admin",
-                        gcashNumber = "09171234567",
+                        gcashAccountName = "",
+                        gcashNumber = "",
                         gcashQrImagePath = null,
                         defaultPromosSeeded = true,
                         sampleBarangaysSeeded = false,
@@ -213,8 +215,9 @@ class VoucherRepository(
                         adminSettingsDao.upsertSettings(settings)
                     }
                 }
-                // Always pull latest barangays/profiles and resellers from VPS relay on startup (cache-busted).
-                // Never seed or resurrect hardcoded default barangays after Clear Data / fresh install / relogin.
+                // Always pull latest GCash details, barangays/profiles, and resellers from VPS relay on startup (cache-busted).
+                // Never seed or resurrect hardcoded defaults after Clear Data / fresh install / relogin.
+                runCatching { relaySync.hydrateGcashFromServer() }
                 val (_, _, reached) = relaySync.hydrateBarangaysAndPromos()
                 runCatching { relaySync.hydrateResellers() }
                 if (reached && !settings.sampleBarangaysSeeded) {
@@ -981,7 +984,7 @@ private fun syncBarangayToRelay(
 
         ensureDefaultsSeeded()
         val existing = adminSettingsDao.getSettings() ?: AdminSettingsEntity()
-        val updated = existing.copy(
+        val candidate = existing.copy(
             id = 1,
             gcashAccountName = trimmedName,
             gcashNumber = trimmedNumber,
@@ -989,24 +992,32 @@ private fun syncBarangayToRelay(
             defaultPromosSeeded = true,
             updatedAt = System.currentTimeMillis()
         )
-        adminSettingsDao.upsertSettings(updated)
-        val synced = runCatching { relaySync.pushGcashSettingsToServer(updated) }.getOrDefault(updated)
-        AuthResult.Success(synced)
+        val result = relaySync.pushGcashSettingsToServer(candidate)
+        if (!result.ok || result.settings == null) {
+            return@withContext AuthResult.Error(
+                result.errorMessage ?: "Failed to save GCash details on server."
+            )
+        }
+        AuthResult.Success(result.settings)
     }
 
     suspend fun saveGcashQrOnly(qrImagePath: String): AuthResult<AdminSettingsEntity> =
         withContext(Dispatchers.IO) {
             ensureDefaultsSeeded()
             val existing = adminSettingsDao.getSettings() ?: AdminSettingsEntity()
-            val updated = existing.copy(
+            val candidate = existing.copy(
                 id = 1,
                 gcashQrImagePath = qrImagePath,
                 defaultPromosSeeded = true,
                 updatedAt = System.currentTimeMillis()
             )
-            adminSettingsDao.upsertSettings(updated)
-            val synced = runCatching { relaySync.pushGcashSettingsToServer(updated) }.getOrDefault(updated)
-            AuthResult.Success(synced)
+            val result = relaySync.pushGcashSettingsToServer(candidate)
+            if (!result.ok || result.settings == null) {
+                return@withContext AuthResult.Error(
+                    result.errorMessage ?: "Failed to upload GCash QR code to server."
+                )
+            }
+            AuthResult.Success(result.settings)
         }
 
     suspend fun saveMikrotikSettings(

@@ -112,13 +112,17 @@ fun AdminSetupTab(
 
     var gcashName by rememberSaveable { mutableStateOf(adminSettings.gcashAccountName) }
     var gcashNumber by rememberSaveable { mutableStateOf(adminSettings.gcashNumber) }
+    var lastSyncedName by rememberSaveable { mutableStateOf(adminSettings.gcashAccountName) }
+    var lastSyncedNumber by rememberSaveable { mutableStateOf(adminSettings.gcashNumber) }
 
-    LaunchedEffect(adminSettings) {
-        if (gcashName.isBlank() && adminSettings.gcashAccountName.isNotBlank()) {
+    LaunchedEffect(adminSettings.gcashAccountName, adminSettings.gcashNumber) {
+        if (adminSettings.gcashAccountName != lastSyncedName) {
             gcashName = adminSettings.gcashAccountName
+            lastSyncedName = adminSettings.gcashAccountName
         }
-        if (gcashNumber.isBlank() && adminSettings.gcashNumber.isNotBlank()) {
+        if (adminSettings.gcashNumber != lastSyncedNumber) {
             gcashNumber = adminSettings.gcashNumber
+            lastSyncedNumber = adminSettings.gcashNumber
         }
     }
 
@@ -185,9 +189,7 @@ fun AdminSetupTab(
                 }
 
                 val qrModel: Any? = remember(adminSettings.gcashQrImagePath) {
-                    val path = adminSettings.gcashQrImagePath
-                    if (RelaySyncRepository.isRemoteUrl(path)) path
-                    else path?.let { File(it) }?.takeIf { it.exists() }
+                    RelaySyncRepository.toImageModel(adminSettings.gcashQrImagePath)
                 }
                 if (qrModel != null) {
                     Box(

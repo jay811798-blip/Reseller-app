@@ -938,6 +938,28 @@ class DashboardViewModel(
         }
     }
 
+    fun refreshGcashFromServer(showFeedback: Boolean = false) {
+        viewModelScope.launch {
+            if (showFeedback) {
+                _uiState.update { it.copy(isSyncing = true) }
+            }
+            val reached = runCatching { repository.hydrateGcashOnly() }.getOrDefault(false)
+            if (showFeedback) {
+                _uiState.update { state ->
+                    state.copy(
+                        isSyncing = false,
+                        adminFeedbackMessage = if (reached) {
+                            "GCash details refreshed from server."
+                        } else {
+                            "Offline — could not refresh GCash details."
+                        },
+                        adminFeedbackIsError = !reached
+                    )
+                }
+            }
+        }
+    }
+
     fun uploadGcashQrImage(context: Context, uri: Uri) {
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, adminFeedbackMessage = null) }
@@ -949,13 +971,25 @@ class DashboardViewModel(
             )
             result.fold(
                 onSuccess = { path ->
-                    repository.saveGcashQrOnly(path)
-                    _uiState.update {
-                        it.copy(
-                            isBusy = false,
-                            adminFeedbackMessage = "GCash QR code image updated.",
-                            adminFeedbackIsError = false
-                        )
+                    when (val saveResult = repository.saveGcashQrOnly(path)) {
+                        is AuthResult.Success -> {
+                            _uiState.update {
+                                it.copy(
+                                    isBusy = false,
+                                    adminFeedbackMessage = "GCash QR code saved to server.",
+                                    adminFeedbackIsError = false
+                                )
+                            }
+                        }
+                        is AuthResult.Error -> {
+                            _uiState.update {
+                                it.copy(
+                                    isBusy = false,
+                                    adminFeedbackMessage = saveResult.message,
+                                    adminFeedbackIsError = true
+                                )
+                            }
+                        }
                     }
                 },
                 onFailure = { error ->
@@ -979,7 +1013,7 @@ class DashboardViewModel(
                     _uiState.update {
                         it.copy(
                             isBusy = false,
-                            adminFeedbackMessage = "GCash account details saved.",
+                            adminFeedbackMessage = "GCash account details saved to server.",
                             adminFeedbackIsError = false
                         )
                     }

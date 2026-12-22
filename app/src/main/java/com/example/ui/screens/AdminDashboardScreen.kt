@@ -78,6 +78,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -196,6 +197,7 @@ fun AdminDashboardScreen(
     onLogoutClick: () -> Unit,
     isSyncing: Boolean = false,
     onRefreshClick: () -> Unit = {},
+    onSetupTabOpened: () -> Unit = {},
     approvingOrderIds: Set<Long> = emptySet(),
     modifier: Modifier = Modifier
 ) {
@@ -203,6 +205,12 @@ fun AdminDashboardScreen(
     var showChangeCredentialsDialog by rememberSaveable { mutableStateOf(false) }
     var showAddBarangayDialog by rememberSaveable { mutableStateOf(false) }
     var orderToReject by remember { mutableStateOf<VoucherOrderEntity?>(null) }
+
+    LaunchedEffect(selectedTab) {
+        if (selectedTab == AdminTab.SETUP) {
+            onSetupTabOpened()
+        }
+    }
 
     val pendingOrdersCount = remember(allOrders) {
         allOrders.count { it.isPendingOrProcessing() }

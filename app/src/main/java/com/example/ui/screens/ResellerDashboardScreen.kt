@@ -1241,9 +1241,7 @@ private fun OrderTicketsTab(
 
                     // Admin's GCash QR Code Image
                     val qrModel: Any? = remember(adminSettings.gcashQrImagePath) {
-                        val path = adminSettings.gcashQrImagePath
-                        if (RelaySyncRepository.isRemoteUrl(path)) path
-                        else StorageHelper.safeExistingFile(path)
+                        RelaySyncRepository.toImageModel(adminSettings.gcashQrImagePath)
                     }
                     val qrCacheKey = adminSettings.gcashQrImagePath.orEmpty()
                     if (qrModel != null) {

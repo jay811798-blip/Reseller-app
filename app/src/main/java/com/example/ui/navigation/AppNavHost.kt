@@ -243,6 +243,9 @@ fun HotspotVoucherNavHost(
                 isSyncing = dashboardState.isSyncing,
                 onRefreshClick = {
                     dashboardViewModel.hydrateAdminFromServer(showFeedback = true)
+                },
+                onSetupTabOpened = {
+                    dashboardViewModel.refreshGcashFromServer(showFeedback = false)
                 }
             )
         }
@@ -490,6 +493,9 @@ fun HotspotVoucherNavHost(
                 },
                 onSetDraftShowGcash = { show ->
                     dashboardViewModel.setDraftShowGcash(context, show)
+                    if (show) {
+                        dashboardViewModel.refreshGcashFromServer(showFeedback = false)
+                    }
                 },
                 onUpdateDraftScrollPosition = { scrollPos ->
                     dashboardViewModel.updateDraftScrollPosition(context, scrollPos)

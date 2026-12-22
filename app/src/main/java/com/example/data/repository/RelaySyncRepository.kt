@@ -77,6 +77,13 @@ data class ServerCommissionUpdateResult(
     val errorMessage: String? = null
 )
 
+data class ServerGcashResult(
+    val ok: Boolean,
+    val settings: AdminSettingsEntity? = null,
+    val httpCode: Int = 0,
+    val errorMessage: String? = null
+)
+
 class RelaySyncRepository(
     private val database: AppDatabase,
     relayBaseUrl: String = ""
@@ -245,6 +252,8 @@ class RelaySyncRepository(
 
                 // Always merge the matching reseller from GET /api/resellers so commission/barangay stay in sync
                 hydrateResellers()
+                // Always pull latest Admin GCash payment details and QR code from GET /api/gcash
+                hydrateGcashFromServer()
                 val fetchedReseller = findResellerByMobile(reseller.mobileNumber) ?: reseller
                 val protectedCommission = CommissionHelper.mergeCommission(
                     existing = reseller.commissionRate,
@@ -394,27 +403,80 @@ class RelaySyncRepository(
         httpRequest("POST", "/api/tickets/$encoded/reject", payload)
     }
 
-    suspend fun pushGcashSettingsToServer(settings: AdminSettingsEntity): AdminSettingsEntity =
+    suspend fun pushGcashSettingsToServer(settings: AdminSettingsEntity): ServerGcashResult =
         withContext(Dispatchers.IO) {
-            val uploadedQr = uploadImageIfLocal(settings.gcashQrImagePath)
-            val updated = if (uploadedQr != settings.gcashQrImagePath) {
-                settings.copy(gcashQrImagePath = uploadedQr).also {
-                    adminSettingsDao.upsertSettings(it)
+            val rawQr = settings.gcashQrImagePath?.trim().orEmpty()
+            val qrUrl = when {
+                rawQr.isEmpty() -> ""
+                isDataImageUri(rawQr) -> rawQr
+                isRemoteUrl(rawQr) -> rawQr
+                rawQr.startsWith("/") && !rawQr.startsWith("/data/") && !rawQr.startsWith("/storage/") ->
+                    resolveImageUrl(rawQr, baseUrl).orEmpty()
+                else -> {
+                    val uploaded = uploadImageIfLocal(rawQr)
+                    when {
+                        !uploaded.isNullOrBlank() && (isRemoteUrl(uploaded) || isDataImageUri(uploaded)) -> uploaded
+                        else -> StorageHelper.safeExistingFile(rawQr)?.let { encodeFileToDataUrl(it) }.orEmpty()
+                    }
                 }
-            } else {
-                settings
             }
+
             val payload = JSONObject()
-                .put("gcashAccountName", updated.gcashAccountName)
-                .put("gcashNumber", updated.gcashNumber)
-                .put("gcashQrImageUrl", resolveImageUrl(updated.gcashQrImagePath, baseUrl).orEmpty())
-                .put("hotspotHeaderName", updated.hotspotHeaderName)
-                .put("hotspotServer", updated.hotspotServer)
-                .put("voucherCodeLength", updated.voucherCodeLength)
-                .put("voucherCodeCharset", updated.voucherCodeCharset)
-                .put("updatedAt", updated.updatedAt)
-            httpRequest("POST", "/api/settings", payload)
-            updated
+                .put("accountName", settings.gcashAccountName.trim())
+                .put("accountNumber", settings.gcashNumber.trim())
+                .put("qrUrl", qrUrl)
+
+            val resp = httpRequest("POST", "/api/gcash", payload, readTimeoutMs = 20_000)
+                ?: return@withContext ServerGcashResult(
+                    ok = false,
+                    errorMessage = "Unable to reach the relay server. Check your connection and try again."
+                )
+            val httpCode = resp.first
+            val rawBody = resp.second
+            if (httpCode !in 200..299 || rawBody.isBlank()) {
+                val serverError = runCatching {
+                    val obj = JSONObject(rawBody)
+                    obj.optString("error").ifBlank { obj.optString("message") }.takeIf { it.isNotBlank() }
+                }.getOrNull()
+                return@withContext ServerGcashResult(
+                    ok = false,
+                    httpCode = httpCode,
+                    errorMessage = serverError ?: "Failed to save GCash details on server (HTTP $httpCode)."
+                )
+            }
+
+            runCatching {
+                val root = JSONObject(rawBody)
+                if (!root.optBoolean("ok", true)) {
+                    val serverError = root.optString("error")
+                        .ifBlank { root.optString("message") }
+                        .ifBlank { "Relay server rejected GCash update." }
+                    return@runCatching ServerGcashResult(
+                        ok = false,
+                        httpCode = httpCode,
+                        errorMessage = serverError
+                    )
+                }
+                val existing = adminSettingsDao.getSettings() ?: settings
+                val saved = parseGcashJsonToSettings(
+                    root = root,
+                    existing = existing.copy(
+                        id = 1,
+                        gcashAccountName = settings.gcashAccountName.trim(),
+                        gcashNumber = settings.gcashNumber.trim(),
+                        gcashQrImagePath = qrUrl.ifBlank { existing.gcashQrImagePath },
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+                adminSettingsDao.upsertSettings(saved)
+                ServerGcashResult(ok = true, settings = saved, httpCode = httpCode)
+            }.getOrElse { err ->
+                ServerGcashResult(
+                    ok = false,
+                    httpCode = httpCode,
+                    errorMessage = err.message ?: "Failed to parse GCash response from server."
+                )
+            }
         }
 
     suspend fun pushBarangayAndPromosToServer(
@@ -746,10 +808,69 @@ class RelaySyncRepository(
             httpRequest("POST", "/api/activation-codes/sync", JSONObject().put("codes", arr))
         }
 
+    suspend fun hydrateGcashFromServer(): Boolean = withContext(Dispatchers.IO) {
+        val resp = httpRequest("GET", "/api/gcash") ?: return@withContext false
+        if (resp.first !in 200..299 || resp.second.isBlank()) return@withContext false
+        runCatching {
+            val root = JSONObject(resp.second)
+            if (!root.optBoolean("ok", true)) return@runCatching false
+            val existing = adminSettingsDao.getSettings() ?: AdminSettingsEntity(id = 1)
+            val updated = parseGcashJsonToSettings(root, existing)
+            adminSettingsDao.upsertSettings(updated)
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun parseGcashJsonToSettings(
+        root: JSONObject,
+        existing: AdminSettingsEntity
+    ): AdminSettingsEntity {
+        val obj = root.optJSONObject("gcash")
+            ?: root.optJSONObject("data")
+            ?: root.optJSONObject("settings")
+            ?: root
+        val hasName = obj.has("accountName") && !obj.isNull("accountName") ||
+            obj.has("gcashAccountName") && !obj.isNull("gcashAccountName")
+        val remoteName = obj.optString("accountName")
+            .ifBlank { obj.optString("gcashAccountName") }
+            .trim()
+        val hasNumber = obj.has("accountNumber") && !obj.isNull("accountNumber") ||
+            obj.has("gcashNumber") && !obj.isNull("gcashNumber")
+        val remoteNumber = obj.optString("accountNumber")
+            .ifBlank { obj.optString("gcashNumber") }
+            .trim()
+        val hasQr = (obj.has("qrUrl") && !obj.isNull("qrUrl")) ||
+            (obj.has("gcashQrImageUrl") && !obj.isNull("gcashQrImageUrl")) ||
+            (obj.has("gcashQrUrl") && !obj.isNull("gcashQrUrl")) ||
+            (obj.has("qrImageUrl") && !obj.isNull("qrImageUrl")) ||
+            (obj.has("gcashQrImagePath") && !obj.isNull("gcashQrImagePath"))
+        val remoteQrRaw = obj.optString("qrUrl")
+            .ifBlank { obj.optString("gcashQrImageUrl") }
+            .ifBlank { obj.optString("gcashQrUrl") }
+            .ifBlank { obj.optString("qrImageUrl") }
+            .ifBlank { obj.optString("gcashQrImagePath") }
+            .trim()
+        val resolvedQr = when {
+            remoteQrRaw.isNotEmpty() -> resolveImageUrl(remoteQrRaw, baseUrl)
+            hasQr -> null
+            else -> existing.gcashQrImagePath
+        }
+        return existing.copy(
+            id = 1,
+            gcashAccountName = if (hasName) remoteName else existing.gcashAccountName,
+            gcashNumber = if (hasNumber) remoteNumber else existing.gcashNumber,
+            gcashQrImagePath = resolvedQr,
+            defaultPromosSeeded = true,
+            sampleBarangaysSeeded = true,
+            updatedAt = parseTimestamp(obj.opt("updatedAt"), System.currentTimeMillis())
+        )
+    }
+
     private suspend fun hydrateSettings(): Boolean {
-        val resp = httpRequest("GET", "/api/settings") ?: return false
-        if (resp.first !in 200..299 || resp.second.isBlank()) return false
-        return runCatching {
+        val gcashOk = hydrateGcashFromServer()
+        val resp = httpRequest("GET", "/api/settings") ?: return gcashOk
+        if (resp.first !in 200..299 || resp.second.isBlank()) return gcashOk
+        val settingsOk = runCatching {
             val json = JSONObject(resp.second)
             if (!json.optBoolean("ok", true)) return@runCatching false
             val s = json.optJSONObject("settings") ?: json
@@ -757,13 +878,15 @@ class RelaySyncRepository(
             val remoteQr = s.optString("gcashQrImageUrl")
                 .ifBlank { s.optString("gcashQrImagePath") }
                 .ifBlank { s.optString("gcashQrUrl") }
+                .ifBlank { s.optString("qrUrl") }
             val resolvedQr = resolveImageUrl(remoteQr, baseUrl) ?: existing.gcashQrImagePath
             adminSettingsDao.upsertSettings(
                 existing.copy(
                     id = 1,
-                    gcashAccountName = s.optString("gcashAccountName").ifBlank { existing.gcashAccountName },
-                    gcashNumber = s.optString("gcashNumber").ifBlank { existing.gcashNumber },
-                    gcashQrImagePath = resolvedQr,
+                    // Never let /api/settings overwrite GCash values already fetched from /api/gcash
+                    gcashAccountName = if (gcashOk) existing.gcashAccountName else s.optString("gcashAccountName").ifBlank { s.optString("accountName") }.ifBlank { existing.gcashAccountName },
+                    gcashNumber = if (gcashOk) existing.gcashNumber else s.optString("gcashNumber").ifBlank { s.optString("accountNumber") }.ifBlank { existing.gcashNumber },
+                    gcashQrImagePath = if (gcashOk) existing.gcashQrImagePath else resolvedQr,
                     hotspotHeaderName = s.optString("hotspotHeaderName").ifBlank { existing.hotspotHeaderName },
                     hotspotServer = s.optString("hotspotServer").ifBlank { existing.hotspotServer },
                     voucherCodeLength = s.optInt("voucherCodeLength", existing.voucherCodeLength).coerceIn(4, 12),
@@ -775,6 +898,7 @@ class RelaySyncRepository(
             )
             true
         }.getOrDefault(false)
+        return gcashOk || settingsOk
     }
 
     suspend fun hydrateBarangaysAndPromos(): Triple<Int, Int, Boolean> {
@@ -1558,11 +1682,33 @@ class RelaySyncRepository(
         fun resolveImageUrl(pathOrUrl: String?, relayBaseUrl: String = DEFAULT_RELAY_URL): String? {
             val clean = pathOrUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
             return when {
+                isDataImageUri(clean) -> clean
                 clean.startsWith("http://", ignoreCase = true) ||
                     clean.startsWith("https://", ignoreCase = true) -> clean
                 clean.startsWith("/") && !clean.startsWith("/data/") && !clean.startsWith("/storage/") ->
                     "${resolveBaseUrl(relayBaseUrl)}$clean"
                 else -> clean
+            }
+        }
+
+        fun isDataImageUri(pathOrUrl: String?): Boolean {
+            val clean = pathOrUrl?.trim().orEmpty()
+            return clean.startsWith("data:image/", ignoreCase = true)
+        }
+
+        fun toImageModel(pathOrUrl: String?): Any? {
+            val clean = pathOrUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            return when {
+                isDataImageUri(clean) -> runCatching {
+                    val commaIdx = clean.indexOf(',')
+                    if (commaIdx <= 0) return@runCatching null
+                    val b64 = clean.substring(commaIdx + 1)
+                    Base64.decode(b64, Base64.DEFAULT)
+                }.getOrNull()
+                isRemoteUrl(clean) -> clean
+                clean.startsWith("/") && !clean.startsWith("/data/") && !clean.startsWith("/storage/") ->
+                    "$DEFAULT_RELAY_URL$clean"
+                else -> StorageHelper.safeExistingFile(clean)
             }
         }
 
