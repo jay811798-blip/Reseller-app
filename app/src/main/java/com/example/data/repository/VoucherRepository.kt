@@ -1240,8 +1240,8 @@ private fun syncBarangayToRelay(
         }
 
         val totalQuantity = mergedItems.sumOf { it.quantity }
-        if (totalQuantity !in 1..500) {
-            return@withContext AuthResult.Error("Total ticket quantity must be between 1 and 500.")
+        if (totalQuantity !in 1..MAX_TOTAL_TICKETS) {
+            return@withContext AuthResult.Error("Total ticket quantity must be between 1 and $MAX_TOTAL_TICKETS.")
         }
 
         ensureDefaultsSeeded()
@@ -1798,6 +1798,7 @@ private fun syncBarangayToRelay(
     }
 
     companion object {
+        const val MAX_TOTAL_TICKETS = 200
         private const val GENERATION_CHUNK_SIZE = 25
         private const val GENERATION_CHUNK_PAUSE_MS = 250L
         private const val ALPHABET_UPPER_ALPHANUMERIC = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"

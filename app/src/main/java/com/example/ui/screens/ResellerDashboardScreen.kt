@@ -9,6 +9,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -39,6 +42,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.HourglassEmpty
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Percent
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.QrCode2
@@ -505,7 +509,9 @@ private fun OrderTicketsTab(
             if (qty > 0) promo to qty else null
         }
     }
+    val maxTotal = VoucherRepository.MAX_TOTAL_TICKETS
     val totalQuantity = selectedLines.sumOf { it.second }
+    val remaining = (maxTotal - totalQuantity).coerceAtLeast(0)
     val commissionPercent = reseller?.commissionRate ?: 0.0
     val pricing = VoucherRepository.calculateBatchPricing(
         items = selectedLines.map { (promo, qty) -> promo.price to qty },
@@ -514,7 +520,8 @@ private fun OrderTicketsTab(
 
     fun updatePromoQty(promoId: Long, nextQty: Int) {
         if (!canOrder) return
-        val clamped = nextQty.coerceIn(0, 500)
+        val currentQty = quantitiesByPromoId[promoId] ?: 0
+        val clamped = nextQty.coerceIn(0, currentQty + remaining)
         onUpdateDraftQuantity(promoId, clamped)
         onClearFeedback()
     }
@@ -668,6 +675,101 @@ private fun OrderTicketsTab(
                                 .testTag("clear_cart_button")
                         ) {
                             Text("Clear")
+                        }
+                    }
+                }
+
+                // Compact 200-ticket global cap note & live counter
+                Surface(
+                    color = if (remaining == 0) {
+                        PendingOrangeContainer.copy(alpha = 0.7f)
+                    } else {
+                        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("order_max_limit_banner")
+                ) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Info,
+                                contentDescription = null,
+                                tint = if (remaining == 0) {
+                                    PendingOrangeContent
+                                } else {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                },
+                                modifier = Modifier
+                                    .padding(top = 1.dp)
+                                    .size(16.dp)
+                            )
+                            Text(
+                                text = "Note: Hanggang 200 pcs maximum lang bawat request (lahat ng profiles pinagsama) para mabilis ang pag-generate at printing. Mag-submit ng bagong request para sa sobra.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (remaining == 0) {
+                                    PendingOrangeContent
+                                } else {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                }
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Surface(
+                                color = if (remaining == 0) {
+                                    PendingOrangeContent
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                },
+                                contentColor = Color.White,
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier.testTag("order_total_counter_badge")
+                            ) {
+                                Text(
+                                    text = "Total: $totalQuantity / $maxTotal pcs",
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                            if (remaining == 0) {
+                                Text(
+                                    text = "Max reached",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = PendingOrangeContent,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.testTag("order_max_reached_warning")
+                                )
+                            } else {
+                                Text(
+                                    text = "$remaining left",
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            }
+                        }
+                        if (remaining == 0) {
+                            Text(
+                                text = "Naabot na ang 200 pcs max. Magbawas muna ng quantity para magdagdag sa ibang profile.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PendingOrangeContent,
+                                fontWeight = FontWeight.Medium
+                            )
                         }
                     }
                 }
@@ -841,15 +943,16 @@ private fun OrderTicketsTab(
                                         }
                                     }
 
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
+                                    @OptIn(ExperimentalLayoutApi::class)
+                                    FlowRow(
                                         horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         // Stepper controls: - [qty] +
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            horizontalArrangement = Arrangement.spacedBy(2.dp)
                                         ) {
                                             FilledTonalIconButton(
                                                 onClick = { updatePromoQty(promo.id, qty - 1) },
@@ -870,14 +973,16 @@ private fun OrderTicketsTab(
                                                 style = MaterialTheme.typography.titleMedium,
                                                 fontWeight = FontWeight.Bold,
                                                 textAlign = TextAlign.Center,
+                                                maxLines = 1,
+                                                softWrap = false,
                                                 modifier = Modifier
-                                                    .widthIn(min = 34.dp)
+                                                    .widthIn(min = 32.dp)
                                                     .testTag("promo_qty_value_${promo.id}")
                                             )
 
                                             FilledTonalIconButton(
                                                 onClick = { updatePromoQty(promo.id, qty + 1) },
-                                                enabled = totalQuantity < 500 && !isBusy,
+                                                enabled = remaining >= 1 && !isBusy,
                                                 modifier = Modifier
                                                     .minimumInteractiveComponentSize()
                                                     .testTag("promo_qty_inc_${promo.id}")
@@ -889,14 +994,16 @@ private fun OrderTicketsTab(
                                             }
                                         }
 
-                                        // Quick-add buttons: +5, +10
+                                        // Quick-add buttons: +5, +10 (clamped to remaining allowance, compact padding to prevent overflow)
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
+                                            val addFive = minOf(5, remaining)
                                             OutlinedButton(
-                                                onClick = { updatePromoQty(promo.id, qty + 5) },
-                                                enabled = totalQuantity + 5 <= 500 && !isBusy,
+                                                onClick = { updatePromoQty(promo.id, qty + addFive) },
+                                                enabled = remaining > 0 && !isBusy,
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                                 shape = RoundedCornerShape(10.dp),
                                                 modifier = Modifier
                                                     .minimumInteractiveComponentSize()
@@ -905,13 +1012,17 @@ private fun OrderTicketsTab(
                                                 Text(
                                                     text = "+5",
                                                     fontFamily = JetBrainsMonoFontFamily,
-                                                    fontWeight = FontWeight.Bold
+                                                    fontWeight = FontWeight.Bold,
+                                                    maxLines = 1,
+                                                    softWrap = false
                                                 )
                                             }
 
+                                            val addTen = minOf(10, remaining)
                                             OutlinedButton(
-                                                onClick = { updatePromoQty(promo.id, qty + 10) },
-                                                enabled = totalQuantity + 10 <= 500 && !isBusy,
+                                                onClick = { updatePromoQty(promo.id, qty + addTen) },
+                                                enabled = remaining > 0 && !isBusy,
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                                 shape = RoundedCornerShape(10.dp),
                                                 modifier = Modifier
                                                     .minimumInteractiveComponentSize()
@@ -920,7 +1031,9 @@ private fun OrderTicketsTab(
                                                 Text(
                                                     text = "+10",
                                                     fontFamily = JetBrainsMonoFontFamily,
-                                                    fontWeight = FontWeight.Bold
+                                                    fontWeight = FontWeight.Bold,
+                                                    maxLines = 1,
+                                                    softWrap = false
                                                 )
                                             }
                                         }
@@ -998,7 +1111,7 @@ private fun OrderTicketsTab(
                     testTag = "summary_discount"
                 )
 
-                if (totalQuantity > 500) {
+                if (totalQuantity > maxTotal) {
                     Surface(
                         color = ErrorContainerDark.copy(alpha = 0.6f),
                         contentColor = ErrorRedDark,
@@ -1006,7 +1119,7 @@ private fun OrderTicketsTab(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "Maximum 500 tickets per combined order. Reduce quantities to continue.",
+                            text = "Maximum $maxTotal tickets per combined order. Reduce quantities to continue.",
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.Medium,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
@@ -1045,7 +1158,7 @@ private fun OrderTicketsTab(
                 onSetDraftShowGcash(true)
                 onClearFeedback()
             },
-            enabled = canOrder && totalQuantity in 1..500,
+            enabled = canOrder && totalQuantity in 1..maxTotal,
             shape = MaterialTheme.shapes.medium,
             modifier = Modifier
                 .fillMaxWidth()
@@ -1079,7 +1192,7 @@ private fun OrderTicketsTab(
             }
         }
 
-        AnimatedVisibility(visible = showGcashSection && canOrder && totalQuantity in 1..500) {
+        AnimatedVisibility(visible = showGcashSection && canOrder && totalQuantity in 1..maxTotal) {
             ElevatedCard(
                 shape = MaterialTheme.shapes.large,
                 colors = CardDefaults.elevatedCardColors(
@@ -1368,7 +1481,7 @@ private fun OrderTicketsTab(
                                 onClearOrderDraft()
                             }
                         },
-                        enabled = canOrder && totalQuantity in 1..500 && receiptFile != null,
+                        enabled = canOrder && totalQuantity in 1..maxTotal && receiptFile != null,
                         shape = MaterialTheme.shapes.medium,
                         modifier = Modifier
                             .fillMaxWidth()

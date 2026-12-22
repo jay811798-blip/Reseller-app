@@ -245,13 +245,19 @@ class DashboardViewModel(
                 emptyMap()
             } else {
                 val obj = JSONObject(raw)
+                var runningTotal = 0
                 buildMap<Long, Int> {
                     val keys = obj.keys()
                     while (keys.hasNext()) {
                         val key = keys.next()
                         val promoId = key.toLongOrNull() ?: continue
-                        val qty = obj.optInt(key, 0).coerceIn(0, 500)
-                        if (qty > 0) put(promoId, qty)
+                        val remaining = (VoucherRepository.MAX_TOTAL_TICKETS - runningTotal).coerceAtLeast(0)
+                        if (remaining == 0) break
+                        val qty = obj.optInt(key, 0).coerceIn(0, remaining)
+                        if (qty > 0) {
+                            put(promoId, qty)
+                            runningTotal += qty
+                        }
                     }
                 }
             }
@@ -287,9 +293,13 @@ class DashboardViewModel(
     }
 
     fun updateDraftQuantity(context: Context, promoId: Long, quantity: Int) {
-        val clamped = quantity.coerceIn(0, 500)
         _uiState.update { state ->
-            val updatedMap = state.orderDraft.quantitiesByPromoId.toMutableMap().apply {
+            val currentMap = state.orderDraft.quantitiesByPromoId
+            val currentQty = currentMap[promoId] ?: 0
+            val otherTotal = (currentMap.values.sum() - currentQty).coerceAtLeast(0)
+            val maxForThisPromo = (VoucherRepository.MAX_TOTAL_TICKETS - otherTotal).coerceAtLeast(0)
+            val clamped = quantity.coerceIn(0, maxForThisPromo)
+            val updatedMap = currentMap.toMutableMap().apply {
                 if (clamped == 0) remove(promoId) else put(promoId, clamped)
             }.toMap()
             val updatedDraft = state.orderDraft.copy(quantitiesByPromoId = updatedMap)
