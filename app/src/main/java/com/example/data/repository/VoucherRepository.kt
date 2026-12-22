@@ -26,8 +26,11 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -144,6 +147,7 @@ class VoucherRepository(
     private val relaySync = RelaySyncRepository(database, relayBaseUrlOverride)
     private val seedMutex = Mutex()
     private val secureRandom = SecureRandom()
+    private val approvingOrderIds = ConcurrentHashMap.newKeySet<Long>()
 
     suspend fun hydrateForAdmin(): RelaySyncSummary = relaySync.hydrateForAdmin()
 
@@ -1325,170 +1329,358 @@ private fun syncBarangayToRelay(
 
     suspend fun approveOrderAndGenerateTickets(orderId: Long): AuthResult<VoucherOrderEntity> =
         withContext(Dispatchers.IO) {
-            ensureDefaultsSeeded()
-            val order = voucherOrderDao.getOrderById(orderId)
-                ?: return@withContext AuthResult.Error("Order not found.")
-            if (order.status != VoucherOrderEntity.STATUS_PENDING) {
-                return@withContext AuthResult.Error("Order is no longer pending.")
+            if (!approvingOrderIds.add(orderId)) {
+                return@withContext AuthResult.Error("Order #$orderId is already processing.")
             }
 
-            val barangay = order.barangayId?.let { barangayDao.getBarangayById(it) }
-            val settings = adminSettingsDao.getSettings() ?: AdminSettingsEntity()
+            var lockedInDb = false
+            var trackedItems: MutableList<OrderLineItem> = mutableListOf()
+            var trackedAllCodes: MutableList<String> = mutableListOf()
+            var shouldEncodeBatch = false
 
-            val targetHost = barangay?.remoteHostPort ?: settings.mikrotikIp
-            val targetUser = barangay?.apiUsername ?: settings.mikrotikUsername
-            val targetPass = barangay?.apiPassword ?: settings.mikrotikPassword
-            val targetMode = barangay?.apiMode ?: BarangayEntity.API_MODE_REST
-            val codeLength = (barangay?.voucherCodeLength ?: settings.voucherCodeLength).coerceIn(4, 12)
-            val codeCharset = barangay?.voucherCodeCharset ?: settings.voucherCodeCharset
-            val headerSnapshot = (barangay?.hotspotHeaderName ?: settings.hotspotHeaderName)
-                .ifBlank { AdminSettingsEntity.DEFAULT_HOTSPOT_HEADER }
-            val server = (barangay?.hotspotServer ?: settings.hotspotServer)
-                .ifBlank { AdminSettingsEntity.DEFAULT_HOTSPOT_SERVER }
-
-            if (targetHost.isBlank() || targetUser.isBlank()) {
-                return@withContext AuthResult.Error(
-                    "Configure Router Host/IP and API Username before approving orders."
-                )
-            }
-
-            val items = order.lineItems()
-            val totalRequested = items.sumOf { it.quantity }.coerceAtLeast(order.quantity)
-            val uniqueCodes = generateUniqueVoucherCodes(totalRequested, codeLength, codeCharset)
-                ?: return@withContext AuthResult.Error(
-                    "Could not generate $totalRequested unique codes with length $codeLength."
-                )
-
-            val allCodesList = uniqueCodes.toList()
-            val approvalTime = System.currentTimeMillis()
-            val mikhmonComment = formatMikhmonComment(
-                orderId = order.id,
-                resellerName = order.resellerName,
-                timestampMillis = approvalTime
-            )
-
-            // Assign codes per line item and push each voucher with its promo's MikroTik profile
-            val updatedItems = mutableListOf<OrderLineItem>()
-            var codeCursor = 0
-            var pushedCount = 0
-            for (item in items) {
-                val (resolvedServer, resolvedLimitUptime) = resolveVoucherConfig(
-    profile = item.mikrotikProfile,
-    editedTimeLimit = null,
-    hotspotServer = server
-)
-
-
-                val itemCodes = allCodesList.subList(codeCursor, (codeCursor + item.quantity).coerceAtMost(allCodesList.size))
-                codeCursor += itemCodes.size
-                for (code in itemCodes) {
-                    pushedCount++
-                    val apiResult = if (barangay != null) {
-                        mikrotikClient.createHotspotVoucherUserWithMode(
-                            routerHostPort = targetHost,
-                            username = targetUser,
-                            password = targetPass,
-                            server = resolvedServer,
-                            profile = item.mikrotikProfile,
-                            voucherCode = code,
-                            comment = mikhmonComment,
-                            apiMode = targetMode
-                        )
+            try {
+                ensureDefaultsSeeded()
+                val order = voucherOrderDao.getOrderById(orderId)
+                    ?: return@withContext AuthResult.Error("Order not found.")
+                if (order.status != VoucherOrderEntity.STATUS_PENDING) {
+                    val msg = if (order.status == VoucherOrderEntity.STATUS_PROCESSING) {
+                        "Order #${order.id} is already processing."
                     } else {
-                        mikrotikClient.createHotspotVoucherUser(
-                            routerIp = targetHost,
-                            username = targetUser,
-                            password = targetPass,
-                            server = resolvedServer,
-                            profile = item.mikrotikProfile,
-                            voucherCode = code,
-                            comment = mikhmonComment
+                        "Order is no longer pending."
+                    }
+                    return@withContext AuthResult.Error(msg)
+                }
+
+                val barangay = order.barangayId?.let { barangayDao.getBarangayById(it) }
+                val settings = adminSettingsDao.getSettings() ?: AdminSettingsEntity()
+
+                val targetHost = barangay?.remoteHostPort ?: settings.mikrotikIp
+                val targetUser = barangay?.apiUsername ?: settings.mikrotikUsername
+                val targetPass = barangay?.apiPassword ?: settings.mikrotikPassword
+                val targetMode = barangay?.apiMode ?: BarangayEntity.API_MODE_REST
+                val codeLength = (barangay?.voucherCodeLength ?: settings.voucherCodeLength).coerceIn(4, 12)
+                val codeCharset = barangay?.voucherCodeCharset ?: settings.voucherCodeCharset
+                val headerSnapshot = (barangay?.hotspotHeaderName ?: settings.hotspotHeaderName)
+                    .ifBlank { AdminSettingsEntity.DEFAULT_HOTSPOT_HEADER }
+                val server = (barangay?.hotspotServer ?: settings.hotspotServer)
+                    .ifBlank { AdminSettingsEntity.DEFAULT_HOTSPOT_SERVER }
+
+                if (targetHost.isBlank() || targetUser.isBlank()) {
+                    return@withContext AuthResult.Error(
+                        "Configure Router Host/IP and API Username before approving orders."
+                    )
+                }
+
+                val approvalTime = System.currentTimeMillis()
+                val mikhmonComment = order.mikrotikComment.ifBlank {
+                    formatMikhmonComment(
+                        orderId = order.id,
+                        resellerName = order.resellerName,
+                        timestampMillis = approvalTime
+                    )
+                }
+
+                // Atomically lock the order to PROCESSING before any generation begins
+                val lockRows = voucherOrderDao.lockOrderForProcessing(
+                    orderId = order.id,
+                    mikrotikComment = mikhmonComment,
+                    hotspotHeaderName = headerSnapshot
+                )
+                if (lockRows != 1) {
+                    return@withContext AuthResult.Error("Order #${order.id} is already processing or modified.")
+                }
+                lockedInDb = true
+
+                // Rehydrate any already-generated codes per denomination for safe retry
+                val items = order.lineItems()
+                shouldEncodeBatch = order.batchItemsJson.isNotBlank() || items.size > 1
+                trackedItems = items.map { item ->
+                    item.copy(
+                        generatedCodes = item.generatedCodes
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .distinct()
+                    )
+                }.toMutableList()
+
+                val globalCodesSet = linkedSetOf<String>()
+                trackedItems.forEach { globalCodesSet.addAll(it.generatedCodes) }
+                order.codesList().forEach { globalCodesSet.add(it) }
+                trackedAllCodes = globalCodesSet.toMutableList()
+
+                val totalRequested = trackedItems.sumOf { it.quantity }.coerceAtLeast(order.quantity)
+
+                for (itemIndex in trackedItems.indices) {
+                    val item = trackedItems[itemIndex]
+                    val existingForItem = item.generatedCodes.toMutableList()
+                    val remainingForItem = (item.quantity - existingForItem.size).coerceAtLeast(0)
+                    if (remainingForItem == 0) continue
+
+                    val (resolvedServer, _) = resolveVoucherConfig(
+                        profile = item.mikrotikProfile,
+                        editedTimeLimit = null,
+                        hotspotServer = server
+                    )
+
+                    val newCodesForItem = generateUniqueVoucherCodes(
+                        quantity = remainingForItem,
+                        codeLength = codeLength,
+                        charsetType = codeCharset,
+                        excludedCodes = globalCodesSet
+                    )?.toList() ?: run {
+                        persistGenerationProgress(order.id, trackedAllCodes, trackedItems, shouldEncodeBatch, releaseToPending = true)
+                        lockedInDb = false
+                        return@withContext AuthResult.Error(
+                            "Could not generate $remainingForItem remaining unique codes for ${item.promoTitle} (length $codeLength). ${trackedAllCodes.size}/$totalRequested saved."
                         )
                     }
-                    when (apiResult) {
-                        is MikrotikResult.Success -> Unit
-                        is MikrotikResult.Error -> {
-                            if (barangay != null) {
-                                barangayDao.updateConnectionStatus(
-                                    barangayId = barangay.id,
-                                    status = BarangayEntity.STATUS_OFFLINE,
-                                    message = apiResult.message,
-                                    testedAt = System.currentTimeMillis()
+
+                    // Push vouchers in internal chunks of 25 with short pauses to prevent bulk timeouts
+                    val chunks = newCodesForItem.chunked(GENERATION_CHUNK_SIZE)
+                    for ((chunkIndex, chunk) in chunks.withIndex()) {
+                        for (code in chunk) {
+                            val apiResult = if (barangay != null) {
+                                mikrotikClient.createHotspotVoucherUserWithMode(
+                                    routerHostPort = targetHost,
+                                    username = targetUser,
+                                    password = targetPass,
+                                    server = resolvedServer,
+                                    profile = item.mikrotikProfile,
+                                    voucherCode = code,
+                                    comment = mikhmonComment,
+                                    apiMode = targetMode
+                                )
+                            } else {
+                                mikrotikClient.createHotspotVoucherUser(
+                                    routerIp = targetHost,
+                                    username = targetUser,
+                                    password = targetPass,
+                                    server = resolvedServer,
+                                    profile = item.mikrotikProfile,
+                                    voucherCode = code,
+                                    comment = mikhmonComment
                                 )
                             }
-                            return@withContext AuthResult.Error(
-                                "MikroTik error on ticket $pushedCount/${allCodesList.size}: ${apiResult.message} Order #${order.id} remains PENDING."
-                            )
+                            when (apiResult) {
+                                is MikrotikResult.Success -> {
+                                    existingForItem.add(code)
+                                    globalCodesSet.add(code)
+                                    trackedAllCodes = globalCodesSet.toMutableList()
+                                    trackedItems[itemIndex] = item.copy(generatedCodes = existingForItem.toList())
+                                }
+                                is MikrotikResult.Error -> {
+                                    persistGenerationProgress(order.id, trackedAllCodes, trackedItems, shouldEncodeBatch, releaseToPending = true)
+                                    lockedInDb = false
+                                    if (barangay != null) {
+                                        barangayDao.updateConnectionStatus(
+                                            barangayId = barangay.id,
+                                            status = BarangayEntity.STATUS_OFFLINE,
+                                            message = apiResult.message,
+                                            testedAt = System.currentTimeMillis()
+                                        )
+                                    }
+                                    val savedCount = trackedItems.sumOf { it.generatedCodes.size }
+                                    val leftCount = (totalRequested - savedCount).coerceAtLeast(0)
+                                    return@withContext AuthResult.Error(
+                                        "MikroTik error on ticket ${savedCount + 1}/$totalRequested (${item.promoTitle}): ${apiResult.message} Saved $savedCount/$totalRequested — retry will generate only the remaining $leftCount."
+                                    )
+                                }
+                            }
+                        }
+
+                        // Persist completed chunk immediately before moving to the next chunk
+                        persistGenerationProgress(order.id, trackedAllCodes, trackedItems, shouldEncodeBatch, releaseToPending = false)
+
+                        val hasMoreChunks = chunkIndex < chunks.lastIndex || itemIndex < trackedItems.lastIndex
+                        if (hasMoreChunks) {
+                            delay(GENERATION_CHUNK_PAUSE_MS)
                         }
                     }
                 }
-                updatedItems.add(item.copy(generatedCodes = itemCodes))
-            }
 
-            if (barangay != null) {
-                barangayDao.updateConnectionStatus(
-                    barangayId = barangay.id,
-                    status = BarangayEntity.STATUS_ONLINE,
-                    message = "Pushed ${allCodesList.size} vouchers (${order.itemizedSummaryText()})",
-                    testedAt = approvalTime
+                // Strict completion verification: only approve when ALL requested quantities match
+                val finalTotalGenerated = trackedItems.sumOf { it.generatedCodes.distinct().size }
+                val allItemsComplete = trackedItems.all { it.generatedCodes.distinct().size == it.quantity }
+                if (!allItemsComplete || finalTotalGenerated != totalRequested) {
+                    persistGenerationProgress(order.id, trackedAllCodes, trackedItems, shouldEncodeBatch, releaseToPending = true)
+                    lockedInDb = false
+                    val remaining = (totalRequested - finalTotalGenerated).coerceAtLeast(0)
+                    return@withContext AuthResult.Error(
+                        "Incomplete generation ($finalTotalGenerated/$totalRequested). Retry Order #${order.id} to generate the remaining $remaining tickets."
+                    )
+                }
+
+                if (barangay != null) {
+                    barangayDao.updateConnectionStatus(
+                        barangayId = barangay.id,
+                        status = BarangayEntity.STATUS_ONLINE,
+                        message = "Pushed $finalTotalGenerated vouchers (${order.itemizedSummaryText()})",
+                        testedAt = approvalTime
+                    )
+                }
+
+                lockedInDb = false
+                persistApprovedOrder(
+                    order = order,
+                    codesList = trackedAllCodes.distinct(),
+                    updatedLineItems = trackedItems,
+                    mikhmonComment = mikhmonComment,
+                    headerSnapshot = headerSnapshot,
+                    approvalTime = approvalTime
                 )
+            } catch (ce: CancellationException) {
+                if (lockedInDb) {
+                    runCatching {
+                        persistGenerationProgress(orderId, trackedAllCodes, trackedItems, shouldEncodeBatch, releaseToPending = true)
+                    }
+                }
+                throw ce
+            } catch (t: Throwable) {
+                if (lockedInDb) {
+                    runCatching {
+                        persistGenerationProgress(orderId, trackedAllCodes, trackedItems, shouldEncodeBatch, releaseToPending = true)
+                    }
+                }
+                AuthResult.Error(t.message ?: "Unexpected error during ticket generation. Saved progress can be retried safely.")
+            } finally {
+                approvingOrderIds.remove(orderId)
             }
-
-            persistApprovedOrder(
-                order = order,
-                codesList = allCodesList,
-                updatedLineItems = updatedItems,
-                mikhmonComment = mikhmonComment,
-                headerSnapshot = headerSnapshot,
-                approvalTime = approvalTime
-            )
         }
 
     suspend fun approveOrderOfflinePreview(orderId: Long): AuthResult<VoucherOrderEntity> =
         withContext(Dispatchers.IO) {
-            ensureDefaultsSeeded()
-            val order = voucherOrderDao.getOrderById(orderId)
-                ?: return@withContext AuthResult.Error("Order not found.")
-            if (order.status != VoucherOrderEntity.STATUS_PENDING) {
-                return@withContext AuthResult.Error("Order is no longer pending.")
+            if (!approvingOrderIds.add(orderId)) {
+                return@withContext AuthResult.Error("Order #$orderId is already processing.")
             }
 
-            val barangay = order.barangayId?.let { barangayDao.getBarangayById(it) }
-            val settings = adminSettingsDao.getSettings() ?: AdminSettingsEntity()
-            val codeLength = (barangay?.voucherCodeLength ?: settings.voucherCodeLength).coerceIn(4, 12)
-            val codeCharset = barangay?.voucherCodeCharset ?: settings.voucherCodeCharset
-            val headerSnapshot = (barangay?.hotspotHeaderName ?: settings.hotspotHeaderName)
-                .ifBlank { AdminSettingsEntity.DEFAULT_HOTSPOT_HEADER }
+            var lockedInDb = false
+            var trackedItems: MutableList<OrderLineItem> = mutableListOf()
+            var trackedAllCodes: MutableList<String> = mutableListOf()
+            var shouldEncodeBatch = false
 
-            val items = order.lineItems()
-            val totalRequested = items.sumOf { it.quantity }.coerceAtLeast(order.quantity)
-            val uniqueCodes = generateUniqueVoucherCodes(totalRequested, codeLength, codeCharset)
-                ?: return@withContext AuthResult.Error("Failed to generate preview voucher codes.")
+            try {
+                ensureDefaultsSeeded()
+                val order = voucherOrderDao.getOrderById(orderId)
+                    ?: return@withContext AuthResult.Error("Order not found.")
+                if (order.status != VoucherOrderEntity.STATUS_PENDING) {
+                    return@withContext AuthResult.Error("Order is no longer pending.")
+                }
 
-            val allCodesList = uniqueCodes.toList()
-            var codeCursor = 0
-            val updatedItems = items.map { item ->
-                val itemCodes = allCodesList.subList(codeCursor, (codeCursor + item.quantity).coerceAtMost(allCodesList.size))
-                codeCursor += itemCodes.size
-                item.copy(generatedCodes = itemCodes)
+                val barangay = order.barangayId?.let { barangayDao.getBarangayById(it) }
+                val settings = adminSettingsDao.getSettings() ?: AdminSettingsEntity()
+                val codeLength = (barangay?.voucherCodeLength ?: settings.voucherCodeLength).coerceIn(4, 12)
+                val codeCharset = barangay?.voucherCodeCharset ?: settings.voucherCodeCharset
+                val headerSnapshot = (barangay?.hotspotHeaderName ?: settings.hotspotHeaderName)
+                    .ifBlank { AdminSettingsEntity.DEFAULT_HOTSPOT_HEADER }
+
+                val approvalTime = System.currentTimeMillis()
+                val mikhmonComment = order.mikrotikComment.ifBlank {
+                    formatMikhmonComment(
+                        orderId = order.id,
+                        resellerName = order.resellerName,
+                        timestampMillis = approvalTime
+                    )
+                }
+
+                val lockRows = voucherOrderDao.lockOrderForProcessing(
+                    orderId = order.id,
+                    mikrotikComment = mikhmonComment,
+                    hotspotHeaderName = headerSnapshot
+                )
+                if (lockRows != 1) {
+                    return@withContext AuthResult.Error("Order #${order.id} is already processing or modified.")
+                }
+                lockedInDb = true
+
+                val items = order.lineItems()
+                shouldEncodeBatch = order.batchItemsJson.isNotBlank() || items.size > 1
+                trackedItems = items.map { item ->
+                    item.copy(
+                        generatedCodes = item.generatedCodes
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .distinct()
+                    )
+                }.toMutableList()
+
+                val globalCodesSet = linkedSetOf<String>()
+                trackedItems.forEach { globalCodesSet.addAll(it.generatedCodes) }
+                order.codesList().forEach { globalCodesSet.add(it) }
+
+                for (itemIndex in trackedItems.indices) {
+                    val item = trackedItems[itemIndex]
+                    val remaining = (item.quantity - item.generatedCodes.size).coerceAtLeast(0)
+                    if (remaining == 0) continue
+                    val newCodes = generateUniqueVoucherCodes(
+                        quantity = remaining,
+                        codeLength = codeLength,
+                        charsetType = codeCharset,
+                        excludedCodes = globalCodesSet
+                    )?.toList() ?: run {
+                        persistGenerationProgress(order.id, globalCodesSet.toList(), trackedItems, shouldEncodeBatch, releaseToPending = true)
+                        lockedInDb = false
+                        return@withContext AuthResult.Error("Failed to generate preview voucher codes.")
+                    }
+                    globalCodesSet.addAll(newCodes)
+                    trackedItems[itemIndex] = item.copy(generatedCodes = item.generatedCodes + newCodes)
+                }
+                trackedAllCodes = globalCodesSet.toMutableList()
+
+                lockedInDb = false
+                persistApprovedOrder(
+                    order = order,
+                    codesList = trackedAllCodes.distinct(),
+                    updatedLineItems = trackedItems,
+                    mikhmonComment = mikhmonComment,
+                    headerSnapshot = headerSnapshot,
+                    approvalTime = approvalTime
+                )
+            } catch (ce: CancellationException) {
+                if (lockedInDb) {
+                    runCatching {
+                        persistGenerationProgress(orderId, trackedAllCodes, trackedItems, shouldEncodeBatch, releaseToPending = true)
+                    }
+                }
+                throw ce
+            } catch (t: Throwable) {
+                if (lockedInDb) {
+                    runCatching {
+                        persistGenerationProgress(orderId, trackedAllCodes, trackedItems, shouldEncodeBatch, releaseToPending = true)
+                    }
+                }
+                AuthResult.Error(t.message ?: "Failed to generate preview voucher codes.")
+            } finally {
+                approvingOrderIds.remove(orderId)
             }
+        }
 
-            val approvalTime = System.currentTimeMillis()
-            val mikhmonComment = formatMikhmonComment(
-                orderId = order.id,
-                resellerName = order.resellerName,
-                timestampMillis = approvalTime
+    private suspend fun persistGenerationProgress(
+        orderId: Long,
+        codesList: List<String>,
+        items: List<OrderLineItem>,
+        shouldEncodeBatch: Boolean,
+        releaseToPending: Boolean
+    ) {
+        val codesJoined = codesList.distinct().joinToString("\n")
+        val batchJson = if (shouldEncodeBatch || items.size > 1) {
+            VoucherOrderEntity.encodeLineItems(items)
+        } else {
+            ""
+        }
+        if (releaseToPending) {
+            voucherOrderDao.releaseProcessingOrderToPending(
+                orderId = orderId,
+                generatedCodes = codesJoined,
+                batchItemsJson = batchJson
             )
-
-            persistApprovedOrder(
-                order = order,
-                codesList = allCodesList,
-                updatedLineItems = updatedItems,
-                mikhmonComment = mikhmonComment,
-                headerSnapshot = headerSnapshot,
-                approvalTime = approvalTime
+        } else {
+            voucherOrderDao.updateOrderGenerationProgress(
+                orderId = orderId,
+                generatedCodes = codesJoined,
+                batchItemsJson = batchJson
             )
         }
+    }
 
     suspend fun rejectOrder(orderId: Long, reason: String? = null): AuthResult<Unit> =
         withContext(Dispatchers.IO) {
@@ -1557,13 +1749,18 @@ private fun syncBarangayToRelay(
     private fun generateUniqueVoucherCodes(
         quantity: Int,
         codeLength: Int,
-        charsetType: String
+        charsetType: String,
+        excludedCodes: Set<String> = emptySet()
     ): LinkedHashSet<String>? {
         val uniqueCodes = LinkedHashSet<String>(quantity)
         var guard = 0
-        while (uniqueCodes.size < quantity && guard < quantity * 30) {
+        val maxAttempts = (quantity + excludedCodes.size).coerceAtLeast(1) * 30
+        while (uniqueCodes.size < quantity && guard < maxAttempts) {
             guard++
-            uniqueCodes.add(buildVoucherCode(codeLength, charsetType))
+            val candidate = buildVoucherCode(codeLength, charsetType)
+            if (candidate !in excludedCodes) {
+                uniqueCodes.add(candidate)
+            }
         }
         return if (uniqueCodes.size < quantity) null else uniqueCodes
     }
@@ -1583,6 +1780,8 @@ private fun syncBarangayToRelay(
     }
 
     companion object {
+        private const val GENERATION_CHUNK_SIZE = 25
+        private const val GENERATION_CHUNK_PAUSE_MS = 250L
         private const val ALPHABET_UPPER_ALPHANUMERIC = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
         private const val ALPHABET_UPPER_ALPHA = "ABCDEFGHJKLMNPQRSTUVWXYZ"
         private const val ALPHABET_NUMERIC = "0123456789"

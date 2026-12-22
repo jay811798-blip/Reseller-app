@@ -969,6 +969,7 @@ class RelaySyncRepository(
             .uppercase(Locale.US)
         val status = when (rawStatus) {
             "APPROVED", "COMPLETED", "PAID" -> VoucherOrderEntity.STATUS_APPROVED
+            "PROCESSING", "IN_PROGRESS" -> VoucherOrderEntity.STATUS_PROCESSING
             "REJECTED", "CANCELLED", "DECLINED" -> VoucherOrderEntity.STATUS_REJECTED
             else -> VoucherOrderEntity.STATUS_PENDING
         }
@@ -1025,14 +1026,26 @@ class RelaySyncRepository(
             }
 
         if (match != null) {
-            val mergedCodes = if (codes.isNotEmpty()) codes.joinToString("\n") else match.generatedCodes
-            val mergedBatchJson = batchItemsJson.ifBlank { match.batchItemsJson }
+            val localCodes = match.codesList()
+            val mergedCodes = if (codes.size >= localCodes.size && codes.isNotEmpty()) {
+                codes.joinToString("\n")
+            } else {
+                match.generatedCodes
+            }
+            val mergedBatchJson = when {
+                match.status == VoucherOrderEntity.STATUS_PROCESSING && match.batchItemsJson.isNotBlank() ->
+                    match.batchItemsJson
+                batchItemsJson.isNotBlank() -> batchItemsJson
+                else -> match.batchItemsJson
+            }
             val mergedProof = proofPath ?: match.receiptImagePath
             val mergedStatus = when {
                 match.status == VoucherOrderEntity.STATUS_APPROVED || status == VoucherOrderEntity.STATUS_APPROVED ->
                     VoucherOrderEntity.STATUS_APPROVED
                 match.status == VoucherOrderEntity.STATUS_REJECTED || status == VoucherOrderEntity.STATUS_REJECTED ->
                     VoucherOrderEntity.STATUS_REJECTED
+                match.status == VoucherOrderEntity.STATUS_PROCESSING || status == VoucherOrderEntity.STATUS_PROCESSING ->
+                    VoucherOrderEntity.STATUS_PROCESSING
                 else -> VoucherOrderEntity.STATUS_PENDING
             }
             val mergedResellerName = when {

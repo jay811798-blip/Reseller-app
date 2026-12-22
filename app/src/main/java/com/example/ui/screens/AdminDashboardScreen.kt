@@ -55,6 +55,7 @@ import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -195,6 +196,7 @@ fun AdminDashboardScreen(
     onLogoutClick: () -> Unit,
     isSyncing: Boolean = false,
     onRefreshClick: () -> Unit = {},
+    approvingOrderIds: Set<Long> = emptySet(),
     modifier: Modifier = Modifier
 ) {
     var selectedTab by rememberSaveable { mutableStateOf(AdminTab.OVERVIEW) }
@@ -203,7 +205,7 @@ fun AdminDashboardScreen(
     var orderToReject by remember { mutableStateOf<VoucherOrderEntity?>(null) }
 
     val pendingOrdersCount = remember(allOrders) {
-        allOrders.count { it.status == VoucherOrderEntity.STATUS_PENDING }
+        allOrders.count { it.isPendingOrProcessing() }
     }
 
     Scaffold(
@@ -367,6 +369,7 @@ fun AdminDashboardScreen(
                     AdminOrdersTab(
                         orders = allOrders,
                         isBusy = isLoading,
+                        approvingOrderIds = approvingOrderIds,
                         feedbackMessage = adminFeedbackMessage,
                         feedbackIsError = adminFeedbackIsError,
                         onApproveOrder = onApproveOrder,
@@ -532,7 +535,7 @@ private fun AdminMainOverviewTab(
         barangays.count { it.connectionStatus == BarangayEntity.STATUS_ONLINE }
     }
     val pendingOrders = remember(orders) {
-        orders.filter { it.status == VoucherOrderEntity.STATUS_PENDING }
+        orders.filter { it.isPendingOrProcessing() }
     }
     val monthlyStats = remember(orders, currentMonth) {
         VoucherRepository.computeMonthlySummary(orders, currentMonth)
@@ -906,13 +909,14 @@ private fun BarangayListCard(
 private fun AdminOrdersTab(
     orders: List<VoucherOrderEntity>,
     isBusy: Boolean,
+    approvingOrderIds: Set<Long> = emptySet(),
     feedbackMessage: String?,
     feedbackIsError: Boolean,
     onApproveOrder: (Long) -> Unit,
     onRejectOrder: (VoucherOrderEntity) -> Unit
 ) {
     val pendingOrders = remember(orders) {
-        orders.filter { it.status == VoucherOrderEntity.STATUS_PENDING }
+        orders.filter { it.isPendingOrProcessing() }
     }
     val dateFormatter = remember { SimpleDateFormat("MMM d, yyyy • hh:mm a", Locale.getDefault()) }
 
@@ -988,10 +992,12 @@ private fun AdminOrdersTab(
             }
         } else {
             items(pendingOrders, key = { it.id }) { order ->
+                val isProcessing = order.status == VoucherOrderEntity.STATUS_PROCESSING || order.id in approvingOrderIds
                 AdminOrderCard(
                     order = order,
                     dateLabel = dateFormatter.format(Date(order.createdAt)),
                     isBusy = isBusy,
+                    isProcessing = isProcessing,
                     onApproveClick = { onApproveOrder(order.id) },
                     onRejectClick = { onRejectOrder(order) }
                 )
@@ -1005,24 +1011,30 @@ private fun AdminOrderCard(
     order: VoucherOrderEntity,
     dateLabel: String,
     isBusy: Boolean,
+    isProcessing: Boolean = order.status == VoucherOrderEntity.STATUS_PROCESSING,
     onApproveClick: () -> Unit,
     onRejectClick: () -> Unit
 ) {
     val isPending = order.status == VoucherOrderEntity.STATUS_PENDING
     val isRejected = order.status == VoucherOrderEntity.STATUS_REJECTED
+    val isPendingOrProcessing = isPending || isProcessing
+    val generatedCount = remember(order.id, order.batchItemsJson, order.generatedCodes) {
+        order.generatedCount()
+    }
+    val remainingCount = (order.quantity - generatedCount).coerceAtLeast(0)
 
     val badgeContainer = when {
-        isPending -> PendingOrangeContainer
+        isPendingOrProcessing -> PendingOrangeContainer
         isRejected -> ErrorContainerDark
         else -> ApprovedGreenContainer
     }
     val badgeContent = when {
-        isPending -> PendingOrangeContent
+        isPendingOrProcessing -> PendingOrangeContent
         isRejected -> ErrorRedDark
         else -> ApprovedGreenContent
     }
     val badgeIcon = when {
-        isPending -> Icons.Rounded.HourglassEmpty
+        isPendingOrProcessing -> Icons.Rounded.HourglassEmpty
         isRejected -> Icons.Rounded.Cancel
         else -> Icons.Rounded.CheckCircle
     }
@@ -1069,13 +1081,21 @@ private fun AdminOrderCard(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                     ) {
-                        Icon(
-                            imageVector = badgeIcon,
-                            contentDescription = null,
-                            modifier = Modifier.size(14.dp)
-                        )
+                        if (isProcessing) {
+                            CircularProgressIndicator(
+                                color = badgeContent,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = badgeIcon,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
                         Text(
-                            text = order.status,
+                            text = if (isProcessing) VoucherOrderEntity.STATUS_PROCESSING else order.status,
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold
                         )
@@ -1249,14 +1269,33 @@ private fun AdminOrderCard(
                 )
             }
 
-            if (isPending) {
+            if (isPendingOrProcessing) {
+                if (isProcessing && order.quantity > 0) {
+                    Text(
+                        text = if (generatedCount > 0) {
+                            "Generating in chunks… ($generatedCount/${order.quantity} saved)"
+                        } else {
+                            "Generating vouchers in chunks… Please wait."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PendingOrangeContent,
+                        fontWeight = FontWeight.Medium
+                    )
+                } else if (isPending && generatedCount > 0 && remainingCount > 0) {
+                    Text(
+                        text = "Generated $generatedCount/${order.quantity} — Retry will generate only the remaining $remainingCount.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PendingOrangeContent,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     OutlinedButton(
                         onClick = onRejectClick,
-                        enabled = !isBusy,
+                        enabled = !isBusy && !isProcessing,
                         colors = ButtonDefaults.outlinedButtonColors(
                             contentColor = MaterialTheme.colorScheme.error
                         ),
@@ -1270,23 +1309,40 @@ private fun AdminOrderCard(
                     }
                     Button(
                         onClick = onApproveClick,
-                        enabled = !isBusy,
+                        enabled = !isBusy && !isProcessing,
                         shape = MaterialTheme.shapes.medium,
                         modifier = Modifier
                             .weight(1.7f)
                             .height(50.dp)
                             .testTag("approve_order_button_${order.id}")
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ConfirmationNumber,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "Approve & Push",
-                            style = MaterialTheme.typography.labelLarge
-                        )
+                        if (isProcessing) {
+                            CircularProgressIndicator(
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Processing...",
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.ConfirmationNumber,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (generatedCount > 0 && remainingCount > 0) {
+                                    "Retry Remaining ($remainingCount)"
+                                } else {
+                                    "Approve & Push"
+                                },
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                        }
                     }
                 }
             } else if (isRejected) {

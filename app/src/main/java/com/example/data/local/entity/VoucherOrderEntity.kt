@@ -68,6 +68,20 @@ data class VoucherOrderEntity(
     val remainingCount: Int
         get() = (quantity.coerceAtLeast(0) - safeRedeemedCount).coerceAtLeast(0)
 
+    fun isPendingOrProcessing(): Boolean =
+        status == STATUS_PENDING || status == STATUS_PROCESSING
+
+    fun generatedCount(): Int = runCatching {
+        val parsed = decodeLineItems(batchItemsJson)
+        if (parsed.isNotEmpty()) {
+            parsed.sumOf { item ->
+                item.generatedCodes.map { it.trim() }.filter { it.isNotEmpty() }.distinct().size
+            }
+        } else {
+            codesList().distinct().size
+        }
+    }.getOrDefault(0)
+
     fun lineItems(): List<OrderLineItem> = runCatching {
         val parsed = decodeLineItems(batchItemsJson)
         if (parsed.isNotEmpty()) {
@@ -139,6 +153,7 @@ data class VoucherOrderEntity(
 
     companion object {
         const val STATUS_PENDING = "PENDING"
+        const val STATUS_PROCESSING = "PROCESSING"
         const val STATUS_APPROVED = "APPROVED"
         const val STATUS_REJECTED = "REJECTED"
 

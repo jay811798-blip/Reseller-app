@@ -57,7 +57,8 @@ data class DashboardUiState(
     val isSyncing: Boolean = false,
     val resellerProfiles: List<TicketPromoEntity> = emptyList(),
     val isLoadingProfiles: Boolean = true,
-    val profilesLoadError: String? = null
+    val profilesLoadError: String? = null,
+    val approvingOrderIds: Set<Long> = emptySet()
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -917,68 +918,92 @@ class DashboardViewModel(
     }
 
     fun approveOrder(orderId: Long) {
+        if (orderId in _uiState.value.approvingOrderIds) return
+        _uiState.update {
+            it.copy(
+                approvingOrderIds = it.approvingOrderIds + orderId,
+                isBusy = true,
+                adminFeedbackMessage = null,
+                adminErrorAlert = null,
+                pendingFallbackOrderId = null
+            )
+        }
         viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    isBusy = true,
-                    adminFeedbackMessage = null,
-                    adminErrorAlert = null,
-                    pendingFallbackOrderId = null
-                )
-            }
-            when (val result = repository.approveOrderAndGenerateTickets(orderId)) {
-                is AuthResult.Success -> {
-                    val origin = result.data.originBarangay.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
-                    _uiState.update {
-                        it.copy(
-                            isBusy = false,
-                            adminFeedbackMessage = "Order #${result.data.id}$origin approved! Created ${result.data.quantity} MikroTik vouchers.",
-                            adminFeedbackIsError = false
-                        )
+            try {
+                when (val result = repository.approveOrderAndGenerateTickets(orderId)) {
+                    is AuthResult.Success -> {
+                        val origin = result.data.originBarangay.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
+                        _uiState.update {
+                            it.copy(
+                                isBusy = (it.approvingOrderIds - orderId).isNotEmpty(),
+                                adminFeedbackMessage = "Order #${result.data.id}$origin approved! Created ${result.data.quantity} MikroTik vouchers.",
+                                adminFeedbackIsError = false
+                            )
+                        }
+                    }
+                    is AuthResult.Error -> {
+                        _uiState.update {
+                            it.copy(
+                                isBusy = (it.approvingOrderIds - orderId).isNotEmpty(),
+                                adminFeedbackMessage = result.message,
+                                adminFeedbackIsError = true,
+                                adminErrorAlert = result.message,
+                                pendingFallbackOrderId = orderId
+                            )
+                        }
                     }
                 }
-                is AuthResult.Error -> {
-                    _uiState.update {
-                        it.copy(
-                            isBusy = false,
-                            adminFeedbackMessage = result.message,
-                            adminFeedbackIsError = true,
-                            adminErrorAlert = result.message,
-                            pendingFallbackOrderId = orderId
-                        )
-                    }
+            } finally {
+                _uiState.update {
+                    val remaining = it.approvingOrderIds - orderId
+                    it.copy(
+                        approvingOrderIds = remaining,
+                        isBusy = remaining.isNotEmpty()
+                    )
                 }
             }
         }
     }
 
     fun approveOrderOfflinePreview(orderId: Long) {
+        if (orderId in _uiState.value.approvingOrderIds) return
+        _uiState.update {
+            it.copy(
+                approvingOrderIds = it.approvingOrderIds + orderId,
+                isBusy = true,
+                adminErrorAlert = null,
+                pendingFallbackOrderId = null
+            )
+        }
         viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    isBusy = true,
-                    adminErrorAlert = null,
-                    pendingFallbackOrderId = null
-                )
-            }
-            when (val result = repository.approveOrderOfflinePreview(orderId)) {
-                is AuthResult.Success -> {
-                    _uiState.update {
-                        it.copy(
-                            isBusy = false,
-                            adminFeedbackMessage = "Preview mode: Order #${result.data.id} approved offline with ${result.data.quantity} demo vouchers.",
-                            adminFeedbackIsError = false
-                        )
+            try {
+                when (val result = repository.approveOrderOfflinePreview(orderId)) {
+                    is AuthResult.Success -> {
+                        _uiState.update {
+                            it.copy(
+                                isBusy = (it.approvingOrderIds - orderId).isNotEmpty(),
+                                adminFeedbackMessage = "Preview mode: Order #${result.data.id} approved offline with ${result.data.quantity} demo vouchers.",
+                                adminFeedbackIsError = false
+                            )
+                        }
+                    }
+                    is AuthResult.Error -> {
+                        _uiState.update {
+                            it.copy(
+                                isBusy = (it.approvingOrderIds - orderId).isNotEmpty(),
+                                adminFeedbackMessage = result.message,
+                                adminFeedbackIsError = true
+                            )
+                        }
                     }
                 }
-                is AuthResult.Error -> {
-                    _uiState.update {
-                        it.copy(
-                            isBusy = false,
-                            adminFeedbackMessage = result.message,
-                            adminFeedbackIsError = true
-                        )
-                    }
+            } finally {
+                _uiState.update {
+                    val remaining = it.approvingOrderIds - orderId
+                    it.copy(
+                        approvingOrderIds = remaining,
+                        isBusy = remaining.isNotEmpty()
+                    )
                 }
             }
         }

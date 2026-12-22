@@ -190,7 +190,7 @@ fun ResellerDashboardScreen(
 ) {
     var selectedTab by rememberSaveable { mutableStateOf(ResellerTab.ORDER_TICKETS) }
     val pendingOrdersCount = remember(orders) {
-        orders.count { it.status == VoucherOrderEntity.STATUS_PENDING }
+        orders.count { it.isPendingOrProcessing() }
     }
 
     Scaffold(
@@ -1454,6 +1454,7 @@ private fun MyTicketsTab(
             ) { _, order ->
                 val isApproved = order.status == VoucherOrderEntity.STATUS_APPROVED
                 val isRejected = order.status == VoucherOrderEntity.STATUS_REJECTED
+                val isProcessing = order.status == VoucherOrderEntity.STATUS_PROCESSING
                 val codes = remember(order.id, order.generatedCodes) {
                     runCatching { order.codesList() }.getOrDefault(emptyList())
                 }
@@ -1529,11 +1530,19 @@ private fun MyTicketsTab(
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = badgeIcon,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(14.dp)
-                                    )
+                                    if (isProcessing) {
+                                        CircularProgressIndicator(
+                                            color = badgeFg,
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = badgeIcon,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
                                     Text(
                                         text = order.status,
                                         style = MaterialTheme.typography.labelMedium,

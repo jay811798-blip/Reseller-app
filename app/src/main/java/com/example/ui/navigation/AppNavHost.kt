@@ -169,6 +169,7 @@ fun HotspotVoucherNavHost(
                 adminFeedbackIsError = dashboardState.adminFeedbackIsError,
                 adminErrorAlert = dashboardState.adminErrorAlert,
                 pendingFallbackOrderId = dashboardState.pendingFallbackOrderId,
+                approvingOrderIds = dashboardState.approvingOrderIds,
                 onOpenBarangayPage = { barangayId ->
                     dashboardViewModel.clearAdminFeedback()
                     authViewModel.clearActivationCodeMessages()

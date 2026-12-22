@@ -16,7 +16,7 @@ interface VoucherOrderDao {
     @Query("SELECT * FROM voucher_orders WHERE barangayId = :barangayId ORDER BY createdAt DESC")
     fun observeOrdersForBarangay(barangayId: Long): Flow<List<VoucherOrderEntity>>
 
-    @Query("SELECT * FROM voucher_orders ORDER BY CASE WHEN status = 'PENDING' THEN 0 ELSE 1 END, createdAt DESC")
+    @Query("SELECT * FROM voucher_orders ORDER BY CASE WHEN status IN ('PENDING', 'PROCESSING') THEN 0 ELSE 1 END, createdAt DESC")
     fun observeAllOrders(): Flow<List<VoucherOrderEntity>>
 
     @Query("SELECT * FROM voucher_orders WHERE id = :orderId LIMIT 1")
@@ -34,13 +34,57 @@ interface VoucherOrderDao {
     @Query(
         """
         UPDATE voucher_orders
+        SET status = 'PROCESSING',
+            mikrotikComment = :mikrotikComment,
+            hotspotHeaderName = :hotspotHeaderName
+        WHERE id = :orderId AND status = 'PENDING'
+        """
+    )
+    suspend fun lockOrderForProcessing(
+        orderId: Long,
+        mikrotikComment: String,
+        hotspotHeaderName: String
+    ): Int
+
+    @Query(
+        """
+        UPDATE voucher_orders
+        SET generatedCodes = :generatedCodes,
+            batchItemsJson = :batchItemsJson
+        WHERE id = :orderId
+        """
+    )
+    suspend fun updateOrderGenerationProgress(
+        orderId: Long,
+        generatedCodes: String,
+        batchItemsJson: String
+    ): Int
+
+    @Query(
+        """
+        UPDATE voucher_orders
+        SET status = 'PENDING',
+            generatedCodes = :generatedCodes,
+            batchItemsJson = :batchItemsJson
+        WHERE id = :orderId AND status = 'PROCESSING'
+        """
+    )
+    suspend fun releaseProcessingOrderToPending(
+        orderId: Long,
+        generatedCodes: String,
+        batchItemsJson: String
+    ): Int
+
+    @Query(
+        """
+        UPDATE voucher_orders
         SET status = :newStatus,
             generatedCodes = :generatedCodes,
             batchItemsJson = :batchItemsJson,
             mikrotikComment = :mikrotikComment,
             hotspotHeaderName = :hotspotHeaderName,
             approvedAt = :approvedAt
-        WHERE id = :orderId AND status = 'PENDING'
+        WHERE id = :orderId AND status IN ('PENDING', 'PROCESSING')
         """
     )
     suspend fun approveOrderIfPending(
