@@ -80,6 +80,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -118,6 +122,7 @@ import com.example.ui.theme.ApprovedGreenContent
 import com.example.ui.theme.ErrorContainerDark
 import com.example.ui.theme.ErrorRedDark
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.viewmodel.OrderDraftState
 import com.example.ui.theme.PendingOrangeContainer
 import com.example.ui.theme.PendingOrangeContent
 import com.example.util.BluetoothPrinterDevice
@@ -186,6 +191,15 @@ fun ResellerDashboardScreen(
     profilesLoadError: String? = null,
     onRetryLoadProfiles: () -> Unit = {},
     onOrderTabReentered: () -> Unit = {},
+    orderDraft: OrderDraftState = OrderDraftState(),
+    onUpdateDraftQuantity: (promoId: Long, quantity: Int) -> Unit = { _, _ -> },
+    onSetDraftShowGcash: (Boolean) -> Unit = {},
+    onUpdateDraftScrollPosition: (Int) -> Unit = {},
+    onClearOrderDraft: () -> Unit = {},
+    onPruneStaleDraftQuantities: (Set<Long>) -> Unit = {},
+    onBeforeOpenReceiptPicker: (scrollPosition: Int) -> Unit = {},
+    onFilePickerReturned: () -> Unit = {},
+    onConsumePendingScrollRestore: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var selectedTab by rememberSaveable { mutableStateOf(ResellerTab.ORDER_TICKETS) }
@@ -344,7 +358,16 @@ fun ResellerDashboardScreen(
                         onClearFeedback = onClearFeedback,
                         isLoadingProfiles = isLoadingProfiles,
                         profilesLoadError = profilesLoadError,
-                        onRetryLoadProfiles = onRetryLoadProfiles
+                        onRetryLoadProfiles = onRetryLoadProfiles,
+                        orderDraft = orderDraft,
+                        onUpdateDraftQuantity = onUpdateDraftQuantity,
+                        onSetDraftShowGcash = onSetDraftShowGcash,
+                        onUpdateDraftScrollPosition = onUpdateDraftScrollPosition,
+                        onClearOrderDraft = onClearOrderDraft,
+                        onPruneStaleDraftQuantities = onPruneStaleDraftQuantities,
+                        onBeforeOpenReceiptPicker = onBeforeOpenReceiptPicker,
+                        onFilePickerReturned = onFilePickerReturned,
+                        onConsumePendingScrollRestore = onConsumePendingScrollRestore
                     )
                 }
                 ResellerTab.MY_TICKETS -> {
@@ -405,30 +428,73 @@ private fun OrderTicketsTab(
     onClearFeedback: () -> Unit,
     isLoadingProfiles: Boolean = false,
     profilesLoadError: String? = null,
-    onRetryLoadProfiles: () -> Unit = {}
+    onRetryLoadProfiles: () -> Unit = {},
+    orderDraft: OrderDraftState = OrderDraftState(),
+    onUpdateDraftQuantity: (promoId: Long, quantity: Int) -> Unit = { _, _ -> },
+    onSetDraftShowGcash: (Boolean) -> Unit = {},
+    onUpdateDraftScrollPosition: (Int) -> Unit = {},
+    onClearOrderDraft: () -> Unit = {},
+    onPruneStaleDraftQuantities: (Set<Long>) -> Unit = {},
+    onBeforeOpenReceiptPicker: (scrollPosition: Int) -> Unit = {},
+    onFilePickerReturned: () -> Unit = {},
+    onConsumePendingScrollRestore: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
+    val scrollState = rememberScrollState(initial = orderDraft.scrollPosition)
     val receiptPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
             onAttachReceiptImage(uri)
         }
+        onFilePickerReturned()
     }
 
-    val quantitiesByPromoId = remember { mutableStateMapOf<Long, Int>() }
-    var showGcashSection by rememberSaveable { mutableStateOf(false) }
-
+    val quantitiesByPromoId = orderDraft.quantitiesByPromoId
+    val showGcashSection = orderDraft.showGcashSection
     val canOrder = !isLoadingProfiles && profilesLoadError == null && activePromos.isNotEmpty() && !isBusy
 
+    // Only prune stale promo IDs once real server profiles are loaded. Never wipe draft state during loading or transient empty states.
     LaunchedEffect(activePromos, isLoadingProfiles, profilesLoadError) {
-        if (isLoadingProfiles || profilesLoadError != null || activePromos.isEmpty()) {
-            showGcashSection = false
+        if (!isLoadingProfiles && profilesLoadError == null && activePromos.isNotEmpty()) {
+            val validIds = activePromos.map { it.id }.toSet()
+            onPruneStaleDraftQuantities(validIds)
         }
-        val validIds = activePromos.map { it.id }.toSet()
-        val staleKeys = quantitiesByPromoId.keys.filter { it !in validIds }
-        staleKeys.forEach { quantitiesByPromoId.remove(it) }
+    }
+
+    // Track scroll position so returning from tabs, file picker, or recreation keeps the user where they were.
+    LaunchedEffect(scrollState) {
+        snapshotFlow { scrollState.value }
+            .distinctUntilChanged()
+            .drop(1)
+            .collect { position ->
+                onUpdateDraftScrollPosition(position)
+            }
+    }
+
+    // Restore scroll position once profiles (and GCash card, if open) have laid out.
+    val pendingScrollRestore = orderDraft.pendingScrollRestore
+    LaunchedEffect(pendingScrollRestore, activePromos.size, showGcashSection, isLoadingProfiles) {
+        val target = pendingScrollRestore ?: return@LaunchedEffect
+        if (isLoadingProfiles) return@LaunchedEffect
+        if (target <= 0) {
+            onConsumePendingScrollRestore()
+            return@LaunchedEffect
+        }
+        // Wait for layout / AnimatedVisibility expansion so maxValue reflects the full form including the GCash section.
+        repeat(30) {
+            withFrameNanos { }
+            if (scrollState.maxValue >= target) {
+                scrollState.scrollTo(target)
+                onConsumePendingScrollRestore()
+                return@LaunchedEffect
+            }
+        }
+        if (scrollState.maxValue > 0) {
+            scrollState.scrollTo(target.coerceIn(0, scrollState.maxValue))
+        }
+        onConsumePendingScrollRestore()
     }
 
     val selectedLines = if (isLoadingProfiles || profilesLoadError != null) {
@@ -449,11 +515,7 @@ private fun OrderTicketsTab(
     fun updatePromoQty(promoId: Long, nextQty: Int) {
         if (!canOrder) return
         val clamped = nextQty.coerceIn(0, 500)
-        if (clamped == 0) {
-            quantitiesByPromoId.remove(promoId)
-        } else {
-            quantitiesByPromoId[promoId] = clamped
-        }
+        onUpdateDraftQuantity(promoId, clamped)
         onClearFeedback()
     }
 
@@ -462,7 +524,7 @@ private fun OrderTicketsTab(
         modifier = Modifier
             .fillMaxSize()
             .widthIn(max = 580.dp)
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(scrollState)
             .padding(horizontal = 20.dp, vertical = 14.dp)
     ) {
         // Reseller Header Card
@@ -597,8 +659,7 @@ private fun OrderTicketsTab(
                     if (totalQuantity > 0) {
                         FilledTonalButton(
                             onClick = {
-                                quantitiesByPromoId.clear()
-                                showGcashSection = false
+                                onClearOrderDraft()
                                 onClearFeedback()
                             },
                             enabled = !isBusy,
@@ -981,7 +1042,7 @@ private fun OrderTicketsTab(
         // Confirmation & GCash QR Section
         Button(
             onClick = {
-                showGcashSection = true
+                onSetDraftShowGcash(true)
                 onClearFeedback()
             },
             enabled = canOrder && totalQuantity in 1..500,
@@ -1184,6 +1245,7 @@ private fun OrderTicketsTab(
 
                         OutlinedButton(
                             onClick = {
+                                onBeforeOpenReceiptPicker(scrollState.value)
                                 receiptPickerLauncher.launch(
                                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                                 )
@@ -1303,8 +1365,7 @@ private fun OrderTicketsTab(
                                 CartItemRequest(promoId = promo.id, quantity = qty)
                             }
                             onSubmitBatchOrder(cartItems) {
-                                quantitiesByPromoId.clear()
-                                showGcashSection = false
+                                onClearOrderDraft()
                             }
                         },
                         enabled = canOrder && totalQuantity in 1..500 && receiptFile != null,

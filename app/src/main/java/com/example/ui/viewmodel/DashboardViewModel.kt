@@ -28,6 +28,18 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.json.JSONObject
+
+data class OrderDraftState(
+    val quantitiesByPromoId: Map<Long, Int> = emptyMap(),
+    val showGcashSection: Boolean = false,
+    val scrollPosition: Int = 0,
+    val pendingScrollRestore: Int? = null,
+    val isAwaitingFilePicker: Boolean = false
+) {
+    fun hasActiveDraft(): Boolean =
+        quantitiesByPromoId.isNotEmpty() || showGcashSection
+}
 
 data class DashboardUiState(
     val adminSettings: AdminSettingsEntity = AdminSettingsEntity(),
@@ -58,7 +70,8 @@ data class DashboardUiState(
     val resellerProfiles: List<TicketPromoEntity> = emptyList(),
     val isLoadingProfiles: Boolean = true,
     val profilesLoadError: String? = null,
-    val approvingOrderIds: Set<Long> = emptySet()
+    val approvingOrderIds: Set<Long> = emptySet(),
+    val orderDraft: OrderDraftState = OrderDraftState()
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -68,6 +81,7 @@ class DashboardViewModel(
 
     private val activeResellerId = MutableStateFlow<Long?>(null)
     private var resellerProfilesFetchSeq: Long = 0L
+    private var lastLoadedProfilesResellerId: Long? = null
     private val _uiState = MutableStateFlow(DashboardUiState())
     val uiState: StateFlow<DashboardUiState> = _uiState.asStateFlow()
 
@@ -143,26 +157,40 @@ class DashboardViewModel(
         }
     }
 
-    fun setActiveReseller(resellerId: Long?) {
+    fun setActiveReseller(resellerId: Long?, context: Context? = null) {
         val previousId = activeResellerId.value
+        val isSwitchingOrClearing = previousId != resellerId || resellerId == null
         activeResellerId.value = resellerId
-        if (previousId != resellerId || resellerId == null) {
+        if (isSwitchingOrClearing) {
             resellerProfilesFetchSeq++
+            lastLoadedProfilesResellerId = null
+            if (resellerId == null && context != null) {
+                clearPersistedOrderDraft(context)
+            }
         }
         _uiState.update { state ->
-            state.copy(
-                resellerFeedbackMessage = null,
-                resellerFeedbackIsError = false,
-                pendingReceiptImagePath = null,
-                resellerProfiles = if (previousId != resellerId || resellerId == null) emptyList() else state.resellerProfiles,
-                isLoadingProfiles = if (resellerId == null) true else if (previousId != resellerId) true else state.isLoadingProfiles,
-                profilesLoadError = if (previousId != resellerId || resellerId == null) null else state.profilesLoadError
-            )
+            if (!isSwitchingOrClearing) {
+                state
+            } else {
+                state.copy(
+                    resellerFeedbackMessage = null,
+                    resellerFeedbackIsError = false,
+                    pendingReceiptImagePath = null,
+                    resellerProfiles = emptyList(),
+                    isLoadingProfiles = true,
+                    profilesLoadError = null,
+                    orderDraft = OrderDraftState()
+                )
+            }
         }
     }
 
-    fun beginResellerSession() {
+    fun beginResellerSession(context: Context? = null) {
         resellerProfilesFetchSeq++
+        lastLoadedProfilesResellerId = null
+        if (context != null) {
+            clearPersistedOrderDraft(context)
+        }
         _uiState.update {
             it.copy(
                 resellerProfiles = emptyList(),
@@ -170,9 +198,227 @@ class DashboardViewModel(
                 profilesLoadError = null,
                 resellerFeedbackMessage = null,
                 resellerFeedbackIsError = false,
-                pendingReceiptImagePath = null
+                pendingReceiptImagePath = null,
+                orderDraft = OrderDraftState()
             )
         }
+    }
+
+    fun hasLoadedProfilesFor(resellerId: Long): Boolean {
+        val state = _uiState.value
+        return lastLoadedProfilesResellerId == resellerId &&
+            state.resellerProfiles.isNotEmpty() &&
+            !state.isLoadingProfiles &&
+            state.profilesLoadError == null
+    }
+
+    fun shouldSkipResumeRefresh(context: Context): Boolean {
+        val state = _uiState.value
+        if (state.orderDraft.isAwaitingFilePicker || state.orderDraft.hasActiveDraft()) {
+            return true
+        }
+        val prefs = context.getSharedPreferences(ORDER_DRAFT_PREFS, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_AWAITING_PICKER, false)) {
+            return true
+        }
+        val targetId = activeResellerId.value ?: state.currentReseller?.id
+        if (targetId != null && prefs.getLong(KEY_RESELLER_ID, -1L) == targetId) {
+            val savedQty = prefs.getString(KEY_QUANTITIES_JSON, "").orEmpty()
+            val savedShowGcash = prefs.getBoolean(KEY_SHOW_GCASH, false)
+            if (savedShowGcash || (savedQty.isNotBlank() && savedQty != "{}")) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fun loadOrderDraft(context: Context, resellerId: Long) {
+        val prefs = context.getSharedPreferences(ORDER_DRAFT_PREFS, Context.MODE_PRIVATE)
+        val savedResellerId = prefs.getLong(KEY_RESELLER_ID, -1L)
+        if (savedResellerId != resellerId) return
+
+        val savedQuantities = runCatching {
+            val raw = prefs.getString(KEY_QUANTITIES_JSON, "").orEmpty()
+            if (raw.isBlank()) {
+                emptyMap()
+            } else {
+                val obj = JSONObject(raw)
+                buildMap<Long, Int> {
+                    val keys = obj.keys()
+                    while (keys.hasNext()) {
+                        val key = keys.next()
+                        val promoId = key.toLongOrNull() ?: continue
+                        val qty = obj.optInt(key, 0).coerceIn(0, 500)
+                        if (qty > 0) put(promoId, qty)
+                    }
+                }
+            }
+        }.getOrDefault(emptyMap())
+
+        val savedShowGcash = prefs.getBoolean(KEY_SHOW_GCASH, false)
+        val savedScrollPos = prefs.getInt(KEY_SCROLL_POS, 0).coerceAtLeast(0)
+        val savedPendingRestore = if (prefs.contains(KEY_PENDING_SCROLL_RESTORE)) {
+            prefs.getInt(KEY_PENDING_SCROLL_RESTORE, 0).coerceAtLeast(0)
+        } else {
+            null
+        }
+        val savedAwaitingPicker = prefs.getBoolean(KEY_AWAITING_PICKER, false)
+        val savedReceiptPath = prefs.getString(KEY_RECEIPT_PATH, null)
+            ?.takeIf { it.isNotBlank() && StorageHelper.safeExistingFile(it) != null }
+
+        _uiState.update { state ->
+            val currentDraft = state.orderDraft
+            val mergedDraft = OrderDraftState(
+                quantitiesByPromoId = currentDraft.quantitiesByPromoId.ifEmpty { savedQuantities },
+                showGcashSection = currentDraft.showGcashSection || savedShowGcash,
+                scrollPosition = if (currentDraft.scrollPosition > 0) currentDraft.scrollPosition else savedScrollPos,
+                pendingScrollRestore = currentDraft.pendingScrollRestore
+                    ?: savedPendingRestore
+                    ?: savedScrollPos.takeIf { it > 0 && savedAwaitingPicker },
+                isAwaitingFilePicker = currentDraft.isAwaitingFilePicker || savedAwaitingPicker
+            )
+            state.copy(
+                orderDraft = mergedDraft,
+                pendingReceiptImagePath = state.pendingReceiptImagePath ?: savedReceiptPath
+            )
+        }
+    }
+
+    fun updateDraftQuantity(context: Context, promoId: Long, quantity: Int) {
+        val clamped = quantity.coerceIn(0, 500)
+        _uiState.update { state ->
+            val updatedMap = state.orderDraft.quantitiesByPromoId.toMutableMap().apply {
+                if (clamped == 0) remove(promoId) else put(promoId, clamped)
+            }.toMap()
+            val updatedDraft = state.orderDraft.copy(quantitiesByPromoId = updatedMap)
+            persistOrderDraft(context, activeResellerId.value ?: state.currentReseller?.id, updatedDraft, state.pendingReceiptImagePath)
+            state.copy(orderDraft = updatedDraft)
+        }
+    }
+
+    fun setDraftShowGcash(context: Context, show: Boolean) {
+        _uiState.update { state ->
+            val updatedDraft = state.orderDraft.copy(showGcashSection = show)
+            persistOrderDraft(context, activeResellerId.value ?: state.currentReseller?.id, updatedDraft, state.pendingReceiptImagePath)
+            state.copy(orderDraft = updatedDraft)
+        }
+    }
+
+    fun updateDraftScrollPosition(context: Context, scrollPosition: Int) {
+        val safePos = scrollPosition.coerceAtLeast(0)
+        val current = _uiState.value.orderDraft
+        if (current.isAwaitingFilePicker || current.pendingScrollRestore != null || current.scrollPosition == safePos) return
+        _uiState.update { state ->
+            val updatedDraft = state.orderDraft.copy(scrollPosition = safePos)
+            persistOrderDraft(context, activeResellerId.value ?: state.currentReseller?.id, updatedDraft, state.pendingReceiptImagePath)
+            state.copy(orderDraft = updatedDraft)
+        }
+    }
+
+    fun clearOrderDraft(context: Context, clearReceipt: Boolean = false) {
+        clearPersistedOrderDraft(context)
+        _uiState.update { state ->
+            state.copy(
+                orderDraft = OrderDraftState(),
+                pendingReceiptImagePath = if (clearReceipt) null else state.pendingReceiptImagePath
+            )
+        }
+    }
+
+    fun pruneStaleDraftQuantities(context: Context, validPromoIds: Set<Long>) {
+        if (validPromoIds.isEmpty()) return
+        _uiState.update { state ->
+            val currentMap = state.orderDraft.quantitiesByPromoId
+            val filtered = currentMap.filterKeys { it in validPromoIds }
+            if (filtered.size == currentMap.size) {
+                state
+            } else {
+                val updatedDraft = state.orderDraft.copy(
+                    quantitiesByPromoId = filtered,
+                    showGcashSection = if (filtered.isEmpty()) false else state.orderDraft.showGcashSection
+                )
+                persistOrderDraft(context, activeResellerId.value ?: state.currentReseller?.id, updatedDraft, state.pendingReceiptImagePath)
+                state.copy(orderDraft = updatedDraft)
+            }
+        }
+    }
+
+    fun markFilePickerLaunched(context: Context, currentScrollPosition: Int) {
+        val safePos = currentScrollPosition.coerceAtLeast(0)
+        _uiState.update { state ->
+            val updatedDraft = state.orderDraft.copy(
+                scrollPosition = safePos,
+                pendingScrollRestore = safePos,
+                isAwaitingFilePicker = true
+            )
+            persistOrderDraft(context, activeResellerId.value ?: state.currentReseller?.id, updatedDraft, state.pendingReceiptImagePath)
+            state.copy(orderDraft = updatedDraft)
+        }
+    }
+
+    fun onFilePickerReturned(context: Context) {
+        _uiState.update { state ->
+            val restoreTarget = state.orderDraft.pendingScrollRestore
+                ?: state.orderDraft.scrollPosition.takeIf { it > 0 }
+            val updatedDraft = state.orderDraft.copy(
+                isAwaitingFilePicker = false,
+                pendingScrollRestore = restoreTarget
+            )
+            persistOrderDraft(context, activeResellerId.value ?: state.currentReseller?.id, updatedDraft, state.pendingReceiptImagePath)
+            state.copy(orderDraft = updatedDraft)
+        }
+    }
+
+    fun consumePendingScrollRestore(context: Context) {
+        _uiState.update { state ->
+            if (state.orderDraft.pendingScrollRestore == null) {
+                state
+            } else {
+                val updatedDraft = state.orderDraft.copy(pendingScrollRestore = null)
+                persistOrderDraft(context, activeResellerId.value ?: state.currentReseller?.id, updatedDraft, state.pendingReceiptImagePath)
+                state.copy(orderDraft = updatedDraft)
+            }
+        }
+    }
+
+    private fun persistOrderDraft(
+        context: Context,
+        resellerId: Long?,
+        draft: OrderDraftState,
+        receiptPath: String?
+    ) {
+        val prefs = context.getSharedPreferences(ORDER_DRAFT_PREFS, Context.MODE_PRIVATE)
+        if (resellerId == null) return
+        val json = JSONObject().apply {
+            draft.quantitiesByPromoId.forEach { (id, qty) ->
+                if (qty > 0) put(id.toString(), qty)
+            }
+        }
+        prefs.edit().apply {
+            putLong(KEY_RESELLER_ID, resellerId)
+            putString(KEY_QUANTITIES_JSON, json.toString())
+            putBoolean(KEY_SHOW_GCASH, draft.showGcashSection)
+            putInt(KEY_SCROLL_POS, draft.scrollPosition.coerceAtLeast(0))
+            if (draft.pendingScrollRestore != null) {
+                putInt(KEY_PENDING_SCROLL_RESTORE, draft.pendingScrollRestore.coerceAtLeast(0))
+            } else {
+                remove(KEY_PENDING_SCROLL_RESTORE)
+            }
+            putBoolean(KEY_AWAITING_PICKER, draft.isAwaitingFilePicker)
+            if (!receiptPath.isNullOrBlank()) {
+                putString(KEY_RECEIPT_PATH, receiptPath)
+            } else {
+                remove(KEY_RECEIPT_PATH)
+            }
+            apply()
+        }
+    }
+
+    private fun clearPersistedOrderDraft(context: Context) {
+        context.getSharedPreferences(ORDER_DRAFT_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .apply()
     }
 
     fun hydrateAdminFromServer(showFeedback: Boolean = false) {
@@ -282,23 +528,29 @@ class DashboardViewModel(
 
     fun refreshResellerProfiles(
         resellerOverride: ResellerEntity? = null,
-        showFeedback: Boolean = false
+        showFeedback: Boolean = false,
+        keepExistingWhileLoading: Boolean = true
     ) {
         val target = resellerOverride ?: _uiState.value.currentReseller ?: return
+        val hadProfiles = _uiState.value.resellerProfiles.isNotEmpty()
+        val preserveExisting = keepExistingWhileLoading && hadProfiles
         val seq = ++resellerProfilesFetchSeq
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isSyncing = true,
-                    isLoadingProfiles = true,
-                    profilesLoadError = null,
-                    resellerProfiles = emptyList()
+                    isLoadingProfiles = if (preserveExisting) false else true,
+                    profilesLoadError = if (preserveExisting) it.profilesLoadError else null,
+                    resellerProfiles = if (preserveExisting) it.resellerProfiles else emptyList()
                 )
             }
             val result = runCatching { repository.fetchLatestResellerProfiles(target) }
             if (seq != resellerProfilesFetchSeq) return@launch
             result.fold(
                 onSuccess = { fetched ->
+                    if (fetched.reachedServer) {
+                        lastLoadedProfilesResellerId = target.id
+                    }
                     _uiState.update { state ->
                         val baseReseller = fetched.syncedReseller ?: state.currentReseller ?: target
                         val existingRate = state.currentReseller?.commissionRate?.takeIf { it > 0.0 }
@@ -310,16 +562,22 @@ class DashboardViewModel(
                                 allowExplicitZero = false
                             )
                         )
+                        val nextProfiles = when {
+                            fetched.reachedServer -> fetched.profiles
+                            preserveExisting -> state.resellerProfiles
+                            else -> emptyList()
+                        }
+                        val nextError = when {
+                            fetched.reachedServer -> fetched.errorMessage
+                            preserveExisting -> null
+                            else -> fetched.errorMessage ?: "Unable to load latest ticket prices. Check your connection and tap Retry."
+                        }
                         state.copy(
                             isSyncing = false,
                             isLoadingProfiles = false,
                             currentReseller = mergedReseller,
-                            resellerProfiles = if (fetched.reachedServer) fetched.profiles else emptyList(),
-                            profilesLoadError = if (!fetched.reachedServer) {
-                                fetched.errorMessage ?: "Unable to load latest ticket prices. Check your connection and tap Retry."
-                            } else {
-                                fetched.errorMessage
-                            },
+                            resellerProfiles = nextProfiles,
+                            profilesLoadError = nextError,
                             resellerFeedbackMessage = if (showFeedback) {
                                 if (fetched.reachedServer) {
                                     "Loaded ${fetched.profiles.size} ticket profiles from server."
@@ -338,8 +596,8 @@ class DashboardViewModel(
                         state.copy(
                             isSyncing = false,
                             isLoadingProfiles = false,
-                            resellerProfiles = emptyList(),
-                            profilesLoadError = msg,
+                            resellerProfiles = if (preserveExisting) state.resellerProfiles else emptyList(),
+                            profilesLoadError = if (preserveExisting) null else msg,
                             resellerFeedbackMessage = if (showFeedback) msg else state.resellerFeedbackMessage,
                             resellerFeedbackIsError = if (showFeedback) true else state.resellerFeedbackIsError
                         )
@@ -354,20 +612,24 @@ class DashboardViewModel(
         showFeedback: Boolean = false
     ) {
         val target = resellerOverride ?: _uiState.value.currentReseller ?: return
+        val preserveExisting = _uiState.value.resellerProfiles.isNotEmpty()
         val seq = ++resellerProfilesFetchSeq
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isSyncing = true,
-                    isLoadingProfiles = true,
-                    profilesLoadError = null,
-                    resellerProfiles = emptyList()
+                    isLoadingProfiles = if (preserveExisting) false else true,
+                    profilesLoadError = if (preserveExisting) it.profilesLoadError else null,
+                    resellerProfiles = if (preserveExisting) it.resellerProfiles else emptyList()
                 )
             }
             val profilesResult = runCatching { repository.fetchLatestResellerProfiles(target) }
             if (seq == resellerProfilesFetchSeq) {
                 profilesResult.fold(
                     onSuccess = { fetched ->
+                        if (fetched.reachedServer) {
+                            lastLoadedProfilesResellerId = target.id
+                        }
                         _uiState.update { state ->
                             val baseReseller = fetched.syncedReseller ?: state.currentReseller ?: target
                             val existingRate = state.currentReseller?.commissionRate?.takeIf { it > 0.0 }
@@ -379,15 +641,21 @@ class DashboardViewModel(
                                     allowExplicitZero = false
                                 )
                             )
+                            val nextProfiles = when {
+                                fetched.reachedServer -> fetched.profiles
+                                preserveExisting -> state.resellerProfiles
+                                else -> emptyList()
+                            }
+                            val nextError = when {
+                                fetched.reachedServer -> fetched.errorMessage
+                                preserveExisting -> null
+                                else -> fetched.errorMessage ?: "Unable to load latest ticket prices. Check your connection and tap Retry."
+                            }
                             state.copy(
                                 isLoadingProfiles = false,
                                 currentReseller = mergedReseller,
-                                resellerProfiles = if (fetched.reachedServer) fetched.profiles else emptyList(),
-                                profilesLoadError = if (!fetched.reachedServer) {
-                                    fetched.errorMessage ?: "Unable to load latest ticket prices. Check your connection and tap Retry."
-                                } else {
-                                    fetched.errorMessage
-                                }
+                                resellerProfiles = nextProfiles,
+                                profilesLoadError = nextError
                             )
                         }
                     },
@@ -397,8 +665,8 @@ class DashboardViewModel(
                         _uiState.update { state ->
                             state.copy(
                                 isLoadingProfiles = false,
-                                resellerProfiles = emptyList(),
-                                profilesLoadError = msg
+                                resellerProfiles = if (preserveExisting) state.resellerProfiles else emptyList(),
+                                profilesLoadError = if (preserveExisting) null else msg
                             )
                         }
                     }
@@ -1045,8 +1313,14 @@ class DashboardViewModel(
             )
             result.fold(
                 onSuccess = { path ->
-                    _uiState.update {
-                        it.copy(
+                    _uiState.update { state ->
+                        persistOrderDraft(
+                            context = context,
+                            resellerId = activeResellerId.value ?: state.currentReseller?.id,
+                            draft = state.orderDraft,
+                            receiptPath = path
+                        )
+                        state.copy(
                             pendingReceiptImagePath = path,
                             resellerFeedbackMessage = null,
                             resellerFeedbackIsError = false
@@ -1065,8 +1339,18 @@ class DashboardViewModel(
         }
     }
 
-    fun clearPendingReceiptImage() {
-        _uiState.update { it.copy(pendingReceiptImagePath = null) }
+    fun clearPendingReceiptImage(context: Context? = null) {
+        _uiState.update { state ->
+            if (context != null) {
+                persistOrderDraft(
+                    context = context,
+                    resellerId = activeResellerId.value ?: state.currentReseller?.id,
+                    draft = state.orderDraft,
+                    receiptPath = null
+                )
+            }
+            state.copy(pendingReceiptImagePath = null)
+        }
     }
 
     fun submitPaymentOrder(
@@ -1082,6 +1366,7 @@ class DashboardViewModel(
 
     fun submitBatchPaymentOrder(
         items: List<CartItemRequest>,
+        context: Context? = null,
         onSuccess: () -> Unit
     ) {
         val resellerId = activeResellerId.value ?: return
@@ -1098,10 +1383,14 @@ class DashboardViewModel(
                 )
             ) {
                 is AuthResult.Success -> {
+                    if (context != null) {
+                        clearPersistedOrderDraft(context)
+                    }
                     _uiState.update {
                         it.copy(
                             isBusy = false,
                             pendingReceiptImagePath = null,
+                            orderDraft = OrderDraftState(),
                             resellerFeedbackMessage = "Combined order submitted! Order #${result.data.id} (${result.data.quantity} pcs) is pending Admin approval.",
                             resellerFeedbackIsError = false
                         )
@@ -1291,6 +1580,17 @@ class DashboardViewModel(
         val allResellers: List<ResellerEntity>,
         val allOrders: List<VoucherOrderEntity>
     )
+
+    companion object {
+        private const val ORDER_DRAFT_PREFS = "order_draft_prefs"
+        private const val KEY_RESELLER_ID = "reseller_id"
+        private const val KEY_QUANTITIES_JSON = "quantities_json"
+        private const val KEY_SHOW_GCASH = "show_gcash"
+        private const val KEY_SCROLL_POS = "scroll_pos"
+        private const val KEY_PENDING_SCROLL_RESTORE = "pending_scroll_restore"
+        private const val KEY_AWAITING_PICKER = "awaiting_picker"
+        private const val KEY_RECEIPT_PATH = "receipt_path"
+    }
 }
 
 class DashboardViewModelFactory(

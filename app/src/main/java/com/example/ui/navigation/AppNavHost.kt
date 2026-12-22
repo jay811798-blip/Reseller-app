@@ -111,7 +111,7 @@ fun HotspotVoucherNavHost(
                 },
                 onLoginClick = { mobile, password ->
                     authViewModel.loginReseller(mobile, password) {
-                        dashboardViewModel.beginResellerSession()
+                        dashboardViewModel.beginResellerSession(context)
                         navController.navigate(AppRoutes.RESELLER_DASHBOARD) {
                             popUpTo(AppRoutes.ROLE_SELECTION) { inclusive = false }
                             launchSingleTop = true
@@ -403,10 +403,13 @@ fun HotspotVoucherNavHost(
             var skipInitialResume by remember(loggedInReseller?.id) { mutableStateOf(true) }
 
             LaunchedEffect(loggedInReseller?.id) {
-                dashboardViewModel.setActiveReseller(loggedInReseller?.id)
+                dashboardViewModel.setActiveReseller(loggedInReseller?.id, context)
                 dashboardViewModel.loadSavedPrinterPrefs(context)
                 if (loggedInReseller != null) {
-                    dashboardViewModel.hydrateResellerFromServer(resellerOverride = loggedInReseller)
+                    dashboardViewModel.loadOrderDraft(context, loggedInReseller.id)
+                    if (!dashboardViewModel.hasLoadedProfilesFor(loggedInReseller.id)) {
+                        dashboardViewModel.hydrateResellerFromServer(resellerOverride = loggedInReseller)
+                    }
                 }
             }
 
@@ -415,11 +418,14 @@ fun HotspotVoucherNavHost(
                     if (event == Lifecycle.Event.ON_RESUME) {
                         if (skipInitialResume) {
                             skipInitialResume = false
+                        } else if (dashboardViewModel.shouldSkipResumeRefresh(context)) {
+                            // Never wipe or reload Order Tickets when returning from the file picker or while a draft is active.
                         } else {
                             latestReseller?.let { target ->
                                 dashboardViewModel.refreshResellerProfiles(
                                     resellerOverride = target,
-                                    showFeedback = false
+                                    showFeedback = false,
+                                    keepExistingWhileLoading = true
                                 )
                             }
                         }
@@ -437,6 +443,7 @@ fun HotspotVoucherNavHost(
                 activePromos = dashboardState.resellerProfiles,
                 orders = dashboardState.resellerOrders,
                 pendingReceiptImagePath = dashboardState.pendingReceiptImagePath,
+                orderDraft = dashboardState.orderDraft,
                 selectedPrinterName = dashboardState.selectedPrinterName,
                 selectedPrinterAddress = dashboardState.selectedPrinterAddress,
                 thermalPaperWidth = dashboardState.thermalPaperWidth,
@@ -449,10 +456,35 @@ fun HotspotVoucherNavHost(
                 onAttachReceiptImage = { uri ->
                     dashboardViewModel.attachReceiptImage(context, uri)
                 },
-                onClearReceiptImage = { dashboardViewModel.clearPendingReceiptImage() },
+                onClearReceiptImage = { dashboardViewModel.clearPendingReceiptImage(context) },
+                onUpdateDraftQuantity = { promoId, qty ->
+                    dashboardViewModel.updateDraftQuantity(context, promoId, qty)
+                },
+                onSetDraftShowGcash = { show ->
+                    dashboardViewModel.setDraftShowGcash(context, show)
+                },
+                onUpdateDraftScrollPosition = { scrollPos ->
+                    dashboardViewModel.updateDraftScrollPosition(context, scrollPos)
+                },
+                onClearOrderDraft = {
+                    dashboardViewModel.clearOrderDraft(context, clearReceipt = false)
+                },
+                onPruneStaleDraftQuantities = { validIds ->
+                    dashboardViewModel.pruneStaleDraftQuantities(context, validIds)
+                },
+                onBeforeOpenReceiptPicker = { scrollPos ->
+                    dashboardViewModel.markFilePickerLaunched(context, scrollPos)
+                },
+                onFilePickerReturned = {
+                    dashboardViewModel.onFilePickerReturned(context)
+                },
+                onConsumePendingScrollRestore = {
+                    dashboardViewModel.consumePendingScrollRestore(context)
+                },
                 onSubmitBatchOrder = { items, onSuccess ->
                     dashboardViewModel.submitBatchPaymentOrder(
                         items = items,
+                        context = context,
                         onSuccess = onSuccess
                     )
                 },
@@ -495,7 +527,7 @@ fun HotspotVoucherNavHost(
                 onClearFeedback = { dashboardViewModel.clearResellerFeedback() },
                 onLogoutClick = {
                     authViewModel.logout()
-                    dashboardViewModel.setActiveReseller(null)
+                    dashboardViewModel.setActiveReseller(null, context)
                     navController.popBackStack(AppRoutes.ROLE_SELECTION, inclusive = false)
                 },
                 isSyncing = dashboardState.isSyncing,
@@ -510,14 +542,18 @@ fun HotspotVoucherNavHost(
                 onRetryLoadProfiles = {
                     dashboardViewModel.refreshResellerProfiles(
                         resellerOverride = dashboardState.currentReseller ?: loggedInReseller,
-                        showFeedback = false
+                        showFeedback = false,
+                        keepExistingWhileLoading = false
                     )
                 },
                 onOrderTabReentered = {
-                    dashboardViewModel.refreshResellerProfiles(
-                        resellerOverride = dashboardState.currentReseller ?: loggedInReseller,
-                        showFeedback = false
-                    )
+                    if (!dashboardViewModel.shouldSkipResumeRefresh(context)) {
+                        dashboardViewModel.refreshResellerProfiles(
+                            resellerOverride = dashboardState.currentReseller ?: loggedInReseller,
+                            showFeedback = false,
+                            keepExistingWhileLoading = true
+                        )
+                    }
                 }
             )
         }
