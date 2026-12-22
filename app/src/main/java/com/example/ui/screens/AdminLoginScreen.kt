@@ -174,7 +174,7 @@ fun AdminLoginScreen(
                                 mobileNumber = it
                                 onInputChanged()
                             },
-                            placeholder = "09000000000",
+                            placeholder = if (isDefaultPasswordActive) "09000000000" else "Enter admin mobile number",
                             imeAction = ImeAction.Next,
                             isError = errorMessage != null,
                             testTag = "admin_login_mobile_input"

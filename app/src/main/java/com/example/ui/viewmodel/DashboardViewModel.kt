@@ -53,7 +53,10 @@ data class DashboardUiState(
     val selectedPrinterAddress: String? = null,
     val thermalPaperWidth: ThermalPaperWidth = ThermalPaperWidth.MM_58,
     val isPrintingThermal: Boolean = false,
-    val isSyncing: Boolean = false
+    val isSyncing: Boolean = false,
+    val resellerProfiles: List<TicketPromoEntity> = emptyList(),
+    val isLoadingProfiles: Boolean = true,
+    val profilesLoadError: String? = null
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -62,6 +65,7 @@ class DashboardViewModel(
 ) : ViewModel() {
 
     private val activeResellerId = MutableStateFlow<Long?>(null)
+    private var resellerProfilesFetchSeq: Long = 0L
     private val _uiState = MutableStateFlow(DashboardUiState())
     val uiState: StateFlow<DashboardUiState> = _uiState.asStateFlow()
 
@@ -105,31 +109,20 @@ class DashboardViewModel(
         viewModelScope.launch {
             activeResellerId.flatMapLatest { id ->
                 if (id == null) {
-                    flowOf(Triple<ResellerEntity?, List<VoucherOrderEntity>, List<TicketPromoEntity>>(null, emptyList(), emptyList()))
+                    flowOf(null to emptyList<VoucherOrderEntity>())
                 } else {
-                    val resellerAndPromos = repository.observeReseller(id).flatMapLatest { reseller ->
-                        val promoFlow = if (reseller?.barangayId != null) {
-                            repository.observeActivePromosForBarangay(reseller.barangayId)
-                        } else {
-                            repository.activePromosFlow
-                        }
-                        combine(flowOf(reseller), promoFlow) { r, promos ->
-                            r to promos
-                        }
-                    }
                     combine(
-                        resellerAndPromos,
+                        repository.observeReseller(id),
                         repository.observeOrdersForReseller(id)
-                    ) { (reseller, promos), orders ->
-                        Triple(reseller, orders, promos)
+                    ) { reseller, orders ->
+                        reseller to orders
                     }
                 }
-            }.collect { (reseller, orders, scopedPromos) ->
+            }.collect { (reseller, orders) ->
                 _uiState.update { state ->
                     state.copy(
                         currentReseller = reseller,
-                        resellerOrders = orders,
-                        activePromos = if (reseller != null) scopedPromos else state.activePromos
+                        resellerOrders = orders
                     )
                 }
             }
@@ -137,9 +130,30 @@ class DashboardViewModel(
     }
 
     fun setActiveReseller(resellerId: Long?) {
+        val previousId = activeResellerId.value
         activeResellerId.value = resellerId
+        if (previousId != resellerId || resellerId == null) {
+            resellerProfilesFetchSeq++
+        }
+        _uiState.update { state ->
+            state.copy(
+                resellerFeedbackMessage = null,
+                resellerFeedbackIsError = false,
+                pendingReceiptImagePath = null,
+                resellerProfiles = if (previousId != resellerId || resellerId == null) emptyList() else state.resellerProfiles,
+                isLoadingProfiles = if (resellerId == null) true else if (previousId != resellerId) true else state.isLoadingProfiles,
+                profilesLoadError = if (previousId != resellerId || resellerId == null) null else state.profilesLoadError
+            )
+        }
+    }
+
+    fun beginResellerSession() {
+        resellerProfilesFetchSeq++
         _uiState.update {
             it.copy(
+                resellerProfiles = emptyList(),
+                isLoadingProfiles = true,
+                profilesLoadError = null,
                 resellerFeedbackMessage = null,
                 resellerFeedbackIsError = false,
                 pendingReceiptImagePath = null
@@ -252,14 +266,111 @@ class DashboardViewModel(
         }
     }
 
+    fun refreshResellerProfiles(
+        resellerOverride: ResellerEntity? = null,
+        showFeedback: Boolean = false
+    ) {
+        val target = resellerOverride ?: _uiState.value.currentReseller ?: return
+        val seq = ++resellerProfilesFetchSeq
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isSyncing = true,
+                    isLoadingProfiles = true,
+                    profilesLoadError = null,
+                    resellerProfiles = emptyList()
+                )
+            }
+            val result = runCatching { repository.fetchLatestResellerProfiles(target) }
+            if (seq != resellerProfilesFetchSeq) return@launch
+            result.fold(
+                onSuccess = { fetched ->
+                    _uiState.update { state ->
+                        state.copy(
+                            isSyncing = false,
+                            isLoadingProfiles = false,
+                            resellerProfiles = if (fetched.reachedServer) fetched.profiles else emptyList(),
+                            profilesLoadError = if (!fetched.reachedServer) {
+                                fetched.errorMessage ?: "Unable to load latest ticket prices. Check your connection and tap Retry."
+                            } else {
+                                fetched.errorMessage
+                            },
+                            resellerFeedbackMessage = if (showFeedback) {
+                                if (fetched.reachedServer) {
+                                    "Loaded ${fetched.profiles.size} ticket profiles from server."
+                                } else {
+                                    fetched.errorMessage ?: "Offline — could not load latest ticket prices."
+                                }
+                            } else state.resellerFeedbackMessage,
+                            resellerFeedbackIsError = if (showFeedback) !fetched.reachedServer else state.resellerFeedbackIsError
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    val msg = err.message?.takeIf { it.isNotBlank() }
+                        ?: "Unable to load latest ticket prices. Check your connection and tap Retry."
+                    _uiState.update { state ->
+                        state.copy(
+                            isSyncing = false,
+                            isLoadingProfiles = false,
+                            resellerProfiles = emptyList(),
+                            profilesLoadError = msg,
+                            resellerFeedbackMessage = if (showFeedback) msg else state.resellerFeedbackMessage,
+                            resellerFeedbackIsError = if (showFeedback) true else state.resellerFeedbackIsError
+                        )
+                    }
+                }
+            )
+        }
+    }
+
     fun hydrateResellerFromServer(
         resellerOverride: ResellerEntity? = null,
         showFeedback: Boolean = false
     ) {
         val target = resellerOverride ?: _uiState.value.currentReseller ?: return
+        val seq = ++resellerProfilesFetchSeq
         viewModelScope.launch {
-            _uiState.update { it.copy(isSyncing = true) }
+            _uiState.update {
+                it.copy(
+                    isSyncing = true,
+                    isLoadingProfiles = true,
+                    profilesLoadError = null,
+                    resellerProfiles = emptyList()
+                )
+            }
+            val profilesResult = runCatching { repository.fetchLatestResellerProfiles(target) }
+            if (seq == resellerProfilesFetchSeq) {
+                profilesResult.fold(
+                    onSuccess = { fetched ->
+                        _uiState.update { state ->
+                            state.copy(
+                                isLoadingProfiles = false,
+                                resellerProfiles = if (fetched.reachedServer) fetched.profiles else emptyList(),
+                                profilesLoadError = if (!fetched.reachedServer) {
+                                    fetched.errorMessage ?: "Unable to load latest ticket prices. Check your connection and tap Retry."
+                                } else {
+                                    fetched.errorMessage
+                                }
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        val msg = err.message?.takeIf { it.isNotBlank() }
+                            ?: "Unable to load latest ticket prices. Check your connection and tap Retry."
+                        _uiState.update { state ->
+                            state.copy(
+                                isLoadingProfiles = false,
+                                resellerProfiles = emptyList(),
+                                profilesLoadError = msg
+                            )
+                        }
+                    }
+                )
+            }
+
             val result = runCatching { repository.hydrateForReseller(target) }
+            if (seq != resellerProfilesFetchSeq) return@launch
             result.fold(
                 onSuccess = { (refreshed, summary) ->
                     _uiState.update { state ->
@@ -270,7 +381,7 @@ class DashboardViewModel(
                                 if (summary.reachedServer) {
                                     "Restored ${summary.ordersSynced} orders and latest promo rates."
                                 } else {
-                                    "Offline — showing cached local data."
+                                    "Offline — could not load latest ticket prices."
                                 }
                             } else state.resellerFeedbackMessage,
                             resellerFeedbackIsError = if (showFeedback) !summary.reachedServer else state.resellerFeedbackIsError

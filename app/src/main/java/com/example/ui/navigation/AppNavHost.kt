@@ -1,11 +1,18 @@
 package com.example.ui.navigation
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
@@ -68,6 +75,9 @@ fun HotspotVoucherNavHost(
         }
 
         composable(AppRoutes.ADMIN_LOGIN) {
+            LaunchedEffect(Unit) {
+                authViewModel.refreshAdminCredentialsFromServer()
+            }
             AdminLoginScreen(
                 isLoading = authState.isLoading,
                 isDefaultPasswordActive = authState.isDefaultAdminPasswordActive,
@@ -101,6 +111,7 @@ fun HotspotVoucherNavHost(
                 },
                 onLoginClick = { mobile, password ->
                     authViewModel.loginReseller(mobile, password) {
+                        dashboardViewModel.beginResellerSession()
                         navController.navigate(AppRoutes.RESELLER_DASHBOARD) {
                             popUpTo(AppRoutes.ROLE_SELECTION) { inclusive = false }
                             launchSingleTop = true
@@ -386,6 +397,10 @@ fun HotspotVoucherNavHost(
 
         composable(AppRoutes.RESELLER_DASHBOARD) {
             val loggedInReseller = authState.loggedInReseller
+            val lifecycleOwner = LocalLifecycleOwner.current
+            val latestReseller by rememberUpdatedState(dashboardState.currentReseller ?: loggedInReseller)
+            var skipInitialResume by remember(loggedInReseller?.id) { mutableStateOf(true) }
+
             LaunchedEffect(loggedInReseller?.id) {
                 dashboardViewModel.setActiveReseller(loggedInReseller?.id)
                 dashboardViewModel.loadSavedPrinterPrefs(context)
@@ -394,10 +409,31 @@ fun HotspotVoucherNavHost(
                 }
             }
 
+            DisposableEffect(lifecycleOwner, loggedInReseller?.id) {
+                val observer = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_RESUME) {
+                        if (skipInitialResume) {
+                            skipInitialResume = false
+                        } else {
+                            latestReseller?.let { target ->
+                                dashboardViewModel.refreshResellerProfiles(
+                                    resellerOverride = target,
+                                    showFeedback = false
+                                )
+                            }
+                        }
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose {
+                    lifecycleOwner.lifecycle.removeObserver(observer)
+                }
+            }
+
             ResellerDashboardScreen(
                 reseller = dashboardState.currentReseller ?: loggedInReseller,
                 adminSettings = dashboardState.adminSettings,
-                activePromos = dashboardState.activePromos,
+                activePromos = dashboardState.resellerProfiles,
                 orders = dashboardState.resellerOrders,
                 pendingReceiptImagePath = dashboardState.pendingReceiptImagePath,
                 selectedPrinterName = dashboardState.selectedPrinterName,
@@ -466,6 +502,20 @@ fun HotspotVoucherNavHost(
                     dashboardViewModel.hydrateResellerFromServer(
                         resellerOverride = dashboardState.currentReseller ?: loggedInReseller,
                         showFeedback = true
+                    )
+                },
+                isLoadingProfiles = dashboardState.isLoadingProfiles,
+                profilesLoadError = dashboardState.profilesLoadError,
+                onRetryLoadProfiles = {
+                    dashboardViewModel.refreshResellerProfiles(
+                        resellerOverride = dashboardState.currentReseller ?: loggedInReseller,
+                        showFeedback = false
+                    )
+                },
+                onOrderTabReentered = {
+                    dashboardViewModel.refreshResellerProfiles(
+                        resellerOverride = dashboardState.currentReseller ?: loggedInReseller,
+                        showFeedback = false
                     )
                 }
             )

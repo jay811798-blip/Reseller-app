@@ -181,6 +181,10 @@ fun ResellerDashboardScreen(
     onLogoutClick: () -> Unit,
     isSyncing: Boolean = false,
     onRefreshClick: () -> Unit = {},
+    isLoadingProfiles: Boolean = false,
+    profilesLoadError: String? = null,
+    onRetryLoadProfiles: () -> Unit = {},
+    onOrderTabReentered: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var selectedTab by rememberSaveable { mutableStateOf(ResellerTab.ORDER_TICKETS) }
@@ -200,15 +204,22 @@ fun ResellerDashboardScreen(
                 actions = {
                     IconButton(
                         onClick = onRefreshClick,
-                        enabled = !isSyncing,
+                        enabled = !isSyncing && !isLoadingProfiles,
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .testTag("reseller_refresh_button")
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Sync from server"
-                        )
+                        if (isSyncing || isLoadingProfiles) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Sync from server"
+                            )
+                        }
                     }
                     IconButton(
                         onClick = onLogoutClick,
@@ -233,8 +244,12 @@ fun ResellerDashboardScreen(
                 NavigationBarItem(
                     selected = selectedTab == ResellerTab.ORDER_TICKETS,
                     onClick = {
+                        val wasOtherTab = selectedTab != ResellerTab.ORDER_TICKETS
                         selectedTab = ResellerTab.ORDER_TICKETS
                         onClearFeedback()
+                        if (wasOtherTab) {
+                            onOrderTabReentered()
+                        }
                     },
                     icon = {
                         Icon(
@@ -325,7 +340,10 @@ fun ResellerDashboardScreen(
                         onCopyNumber = { number ->
                             onNotifyInfo("Copied GCash number $number.")
                         },
-                        onClearFeedback = onClearFeedback
+                        onClearFeedback = onClearFeedback,
+                        isLoadingProfiles = isLoadingProfiles,
+                        profilesLoadError = profilesLoadError,
+                        onRetryLoadProfiles = onRetryLoadProfiles
                     )
                 }
                 ResellerTab.MY_TICKETS -> {
@@ -349,6 +367,7 @@ fun ResellerDashboardScreen(
                         onGoToOrderTickets = {
                             selectedTab = ResellerTab.ORDER_TICKETS
                             onClearFeedback()
+                            onOrderTabReentered()
                         }
                     )
                 }
@@ -382,7 +401,10 @@ private fun OrderTicketsTab(
     onClearReceiptImage: () -> Unit,
     onSubmitBatchOrder: (items: List<CartItemRequest>, onSubmitted: () -> Unit) -> Unit,
     onCopyNumber: (String) -> Unit,
-    onClearFeedback: () -> Unit
+    onClearFeedback: () -> Unit,
+    isLoadingProfiles: Boolean = false,
+    profilesLoadError: String? = null,
+    onRetryLoadProfiles: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
@@ -397,15 +419,24 @@ private fun OrderTicketsTab(
     val quantitiesByPromoId = remember { mutableStateMapOf<Long, Int>() }
     var showGcashSection by rememberSaveable { mutableStateOf(false) }
 
-    LaunchedEffect(activePromos) {
+    val canOrder = !isLoadingProfiles && profilesLoadError == null && activePromos.isNotEmpty() && !isBusy
+
+    LaunchedEffect(activePromos, isLoadingProfiles, profilesLoadError) {
+        if (isLoadingProfiles || profilesLoadError != null || activePromos.isEmpty()) {
+            showGcashSection = false
+        }
         val validIds = activePromos.map { it.id }.toSet()
         val staleKeys = quantitiesByPromoId.keys.filter { it !in validIds }
         staleKeys.forEach { quantitiesByPromoId.remove(it) }
     }
 
-    val selectedLines = activePromos.mapNotNull { promo ->
-        val qty = quantitiesByPromoId[promo.id] ?: 0
-        if (qty > 0) promo to qty else null
+    val selectedLines = if (isLoadingProfiles || profilesLoadError != null) {
+        emptyList()
+    } else {
+        activePromos.mapNotNull { promo ->
+            val qty = quantitiesByPromoId[promo.id] ?: 0
+            if (qty > 0) promo to qty else null
+        }
     }
     val totalQuantity = selectedLines.sumOf { it.second }
     val commissionPercent = reseller?.commissionRate ?: 0.0
@@ -415,6 +446,7 @@ private fun OrderTicketsTab(
     )
 
     fun updatePromoQty(promoId: Long, nextQty: Int) {
+        if (!canOrder) return
         val clamped = nextQty.coerceIn(0, 500)
         if (clamped == 0) {
             quantitiesByPromoId.remove(promoId)
@@ -578,18 +610,97 @@ private fun OrderTicketsTab(
                     }
                 }
 
-                if (activePromos.isEmpty()) {
+                if (isLoadingProfiles) {
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant,
                         shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("profiles_loading_state")
                     ) {
-                        Text(
-                            text = "No ticket promos available yet. Ask Admin to add ticket promos.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            modifier = Modifier.padding(18.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.5.dp,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Text(
+                                text = "Loading latest ticket prices...",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                } else if (profilesLoadError != null) {
+                    Surface(
+                        color = ErrorContainerDark.copy(alpha = 0.45f),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("profiles_error_state")
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier.padding(16.dp)
-                        )
+                        ) {
+                            Text(
+                                text = profilesLoadError,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = ErrorRedDark
+                            )
+                            OutlinedButton(
+                                onClick = onRetryLoadProfiles,
+                                enabled = !isBusy,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("profiles_retry_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Retry")
+                            }
+                        }
+                    }
+                } else if (activePromos.isEmpty()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("profiles_empty_state")
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.padding(16.dp)
+                        ) {
+                            Text(
+                                text = "No ticket profiles saved on the server for your barangay yet. Ask Admin to add ticket promos.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            OutlinedButton(
+                                onClick = onRetryLoadProfiles,
+                                enabled = !isBusy,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("profiles_retry_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Retry")
+                            }
+                        }
                     }
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -872,29 +983,41 @@ private fun OrderTicketsTab(
                 showGcashSection = true
                 onClearFeedback()
             },
-            enabled = totalQuantity in 1..500 && !isBusy,
+            enabled = canOrder && totalQuantity in 1..500,
             shape = MaterialTheme.shapes.medium,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(54.dp)
                 .testTag("confirm_order_show_gcash_button")
         ) {
-            Icon(
-                imageVector = Icons.Rounded.QrCode2,
-                contentDescription = null
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = if (totalQuantity > 0) {
-                    "Confirm Order ($totalQuantity pcs) & Show GCash QR"
-                } else {
-                    "Confirm Order & Show GCash QR"
-                },
-                style = MaterialTheme.typography.labelLarge
-            )
+            if (isLoadingProfiles) {
+                CircularProgressIndicator(
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Loading latest ticket prices...",
+                    style = MaterialTheme.typography.labelLarge
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.QrCode2,
+                    contentDescription = null
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (totalQuantity > 0) {
+                        "Confirm Order ($totalQuantity pcs) & Show GCash QR"
+                    } else {
+                        "Confirm Order & Show GCash QR"
+                    },
+                    style = MaterialTheme.typography.labelLarge
+                )
+            }
         }
 
-        AnimatedVisibility(visible = showGcashSection && totalQuantity in 1..500) {
+        AnimatedVisibility(visible = showGcashSection && canOrder && totalQuantity in 1..500) {
             ElevatedCard(
                 shape = MaterialTheme.shapes.large,
                 colors = CardDefaults.elevatedCardColors(
@@ -1183,14 +1306,14 @@ private fun OrderTicketsTab(
                                 showGcashSection = false
                             }
                         },
-                        enabled = totalQuantity in 1..500 && receiptFile != null && !isBusy,
+                        enabled = canOrder && totalQuantity in 1..500 && receiptFile != null,
                         shape = MaterialTheme.shapes.medium,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(54.dp)
                             .testTag("submit_payment_confirmation_button")
                     ) {
-                        if (isBusy) {
+                        if (isBusy || isLoadingProfiles) {
                             CircularProgressIndicator(
                                 strokeWidth = 2.5.dp,
                                 color = MaterialTheme.colorScheme.onPrimary,

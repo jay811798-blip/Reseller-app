@@ -9,12 +9,19 @@ import com.example.data.local.entity.ActivationCodeEntity
 import com.example.data.local.entity.AdminEntity
 import com.example.data.local.entity.ResellerEntity
 import com.example.security.PasswordHasher
+import java.security.MessageDigest
 import java.security.SecureRandom
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+
+data class AdminSyncStatus(
+    val admin: AdminEntity?,
+    val isDefaultPasswordActive: Boolean,
+    val reachedServer: Boolean
+)
 
 sealed interface AuthResult<out T> {
     data class Success<T>(val data: T) : AuthResult<T>
@@ -41,27 +48,64 @@ class AuthRepository(
     fun observeActivationCodesForBarangay(barangayId: Long): Flow<List<ActivationCodeEntity>> =
         activationCodeDao.observeCodesForBarangay(barangayId)
 
-    suspend fun ensureDefaultAdminSeeded() {
-        withContext(Dispatchers.IO) {
-            seedMutex.withLock {
-                if (adminDao.getAdmin() == null) {
-                    adminDao.insertIgnore(
-                        AdminEntity(
-                            id = 1,
-                            mobileNumber = DEFAULT_ADMIN_NUMBER,
-                            passwordHash = PasswordHasher.hash(DEFAULT_ADMIN_PASSWORD),
-                            isDefaultPassword = true,
-                            updatedAt = System.currentTimeMillis()
-                        )
+    suspend fun syncAdminFromServer(): AdminSyncStatus = withContext(Dispatchers.IO) {
+        seedMutex.withLock {
+            val existing = adminDao.getAdmin()
+            val remote = relaySync.fetchRemoteAdmin()
+            if (remote.reachedServer) {
+                if (remote.hasCustomCredentials) {
+                    val syncedMobile = remote.mobile.ifBlank { existing?.mobileNumber.orEmpty() }
+                    val syncedHash = if (remote.password.isNotEmpty()) {
+                        PasswordHasher.hash(remote.password)
+                    } else {
+                        existing?.passwordHash.orEmpty()
+                    }
+                    val syncedAdmin = AdminEntity(
+                        id = 1,
+                        mobileNumber = syncedMobile,
+                        passwordHash = syncedHash,
+                        isDefaultPassword = false,
+                        updatedAt = remote.updatedAt
+                    )
+                    adminDao.upsertAdmin(syncedAdmin)
+                    return@withLock AdminSyncStatus(
+                        admin = syncedAdmin,
+                        isDefaultPasswordActive = false,
+                        reachedServer = true
                     )
                 }
+
+                // Server explicitly reports no custom password configured yet
+                val effectiveAdmin = existing ?: AdminEntity(
+                    id = 1,
+                    mobileNumber = remote.mobile.ifBlank { DEFAULT_ADMIN_NUMBER },
+                    passwordHash = PasswordHasher.hash(DEFAULT_ADMIN_PASSWORD),
+                    isDefaultPassword = true,
+                    updatedAt = System.currentTimeMillis()
+                ).also { adminDao.upsertAdmin(it) }
+
+                return@withLock AdminSyncStatus(
+                    admin = effectiveAdmin,
+                    isDefaultPasswordActive = effectiveAdmin.isDefaultPassword,
+                    reachedServer = true
+                )
             }
+
+            // Offline / unreachable: never assume default credentials on an empty DB
+            AdminSyncStatus(
+                admin = existing,
+                isDefaultPasswordActive = existing?.isDefaultPassword == true,
+                reachedServer = false
+            )
         }
+    }
+
+    suspend fun ensureDefaultAdminSeeded() {
+        syncAdminFromServer()
     }
 
     suspend fun loginAdmin(mobileNumber: String, password: String): AuthResult<AdminEntity> =
     withContext(Dispatchers.IO) {
-        ensureDefaultAdminSeeded()
         val normalizedNumber = mobileNumber.trim()
         if (normalizedNumber.isEmpty() || password.isEmpty()) {
             return@withContext AuthResult.Error("Please enter both mobile number and password.")
@@ -77,7 +121,99 @@ class AuthRepository(
             rawBaseUrl
         }
 
-        try {
+        val existing = adminDao.getAdmin()
+        val remote = relaySync.fetchRemoteAdmin()
+
+        if (remote.reachedServer && remote.hasCustomCredentials) {
+            val syncedMobile = remote.mobile.ifBlank { existing?.mobileNumber.orEmpty() }
+            val syncedHash = if (remote.password.isNotEmpty()) {
+                PasswordHasher.hash(remote.password)
+            } else {
+                existing?.passwordHash.orEmpty()
+            }
+            val syncedAdmin = AdminEntity(
+                id = 1,
+                mobileNumber = syncedMobile,
+                passwordHash = syncedHash,
+                isDefaultPassword = false,
+                updatedAt = remote.updatedAt
+            )
+            adminDao.upsertAdmin(syncedAdmin)
+
+            if (remote.mobile.isNotEmpty() && remote.password.isNotEmpty()) {
+                val mobileMatches = normalizedNumber == remote.mobile
+                val passwordMatches = MessageDigest.isEqual(
+                    password.toByteArray(Charsets.UTF_8),
+                    remote.password.toByteArray(Charsets.UTF_8)
+                )
+                return@withContext if (mobileMatches && passwordMatches) {
+                    AuthResult.Success(syncedAdmin)
+                } else {
+                    AuthResult.Error("Invalid admin mobile number or password.")
+                }
+            }
+
+            // Server reports hasPassword=true without returning plaintext: verify via POST route only
+            val remotePostResult = attemptAdminLoginPost(baseUrl, normalizedNumber, password)
+            return@withContext when (remotePostResult) {
+                is AuthResult.Success -> {
+                    val verifiedAdmin = remotePostResult.data.copy(isDefaultPassword = false)
+                    adminDao.upsertAdmin(verifiedAdmin)
+                    AuthResult.Success(verifiedAdmin)
+                }
+                is AuthResult.Error -> remotePostResult
+                null -> AuthResult.Error("Unable to verify admin credentials with the server. Please try again.")
+            }
+        }
+
+        // Try server POST auth route first when reachable or when custom creds weren't returned by GET
+        val remotePostResult = attemptAdminLoginPost(baseUrl, normalizedNumber, password)
+        if (remotePostResult != null) {
+            if (remotePostResult is AuthResult.Success) {
+                adminDao.upsertAdmin(remotePostResult.data)
+            }
+            return@withContext remotePostResult
+        }
+
+        if (remote.reachedServer && !remote.hasCustomCredentials) {
+            val localOrSeeded = existing ?: AdminEntity(
+                id = 1,
+                mobileNumber = remote.mobile.ifBlank { DEFAULT_ADMIN_NUMBER },
+                passwordHash = PasswordHasher.hash(DEFAULT_ADMIN_PASSWORD),
+                isDefaultPassword = true,
+                updatedAt = System.currentTimeMillis()
+            ).also { adminDao.upsertAdmin(it) }
+
+            if (localOrSeeded.mobileNumber != normalizedNumber ||
+                !PasswordHasher.verify(password, localOrSeeded.passwordHash)
+            ) {
+                return@withContext AuthResult.Error("Invalid admin mobile number or password.")
+            }
+            return@withContext AuthResult.Success(localOrSeeded)
+        }
+
+        // Offline fallback only when a local admin account already exists (never seed hardcoded defaults offline)
+        val localAdmin = existing
+            ?: return@withContext AuthResult.Error(
+                "Unable to reach server to verify admin credentials. Check your connection and try again."
+            )
+
+        if (localAdmin.passwordHash.isBlank() ||
+            localAdmin.mobileNumber != normalizedNumber ||
+            !PasswordHasher.verify(password, localAdmin.passwordHash)
+        ) {
+            return@withContext AuthResult.Error("Invalid admin mobile number or password.")
+        }
+
+        AuthResult.Success(localAdmin)
+    }
+
+    private fun attemptAdminLoginPost(
+        baseUrl: String,
+        mobileNumber: String,
+        password: String
+    ): AuthResult<AdminEntity>? {
+        return try {
             val url = URL("$baseUrl/api/auth/admin-login")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
@@ -88,7 +224,7 @@ class AuthRepository(
             }
 
             val payload = JSONObject()
-                .put("mobile", normalizedNumber)
+                .put("mobile", mobileNumber)
                 .put("password", password)
                 .toString()
 
@@ -106,39 +242,30 @@ class AuthRepository(
                 if (json.optBoolean("ok", false)) {
                     val syncedAdmin = AdminEntity(
                         id = 1,
-                        mobileNumber = normalizedNumber,
+                        mobileNumber = mobileNumber,
                         passwordHash = PasswordHasher.hash(password),
                         isDefaultPassword = json.optBoolean("isDefaultPassword", false),
                         updatedAt = System.currentTimeMillis()
                     )
-                    adminDao.updateAdmin(syncedAdmin)
-                    return@withContext AuthResult.Success(syncedAdmin)
+                    AuthResult.Success(syncedAdmin)
                 } else {
                     val serverMsg = json.optString("error")
                         .ifBlank { json.optString("message") }
                         .ifBlank { "Invalid admin mobile number or password." }
-                    return@withContext AuthResult.Error(serverMsg)
+                    AuthResult.Error(serverMsg)
                 }
+            } else {
+                null
             }
         } catch (_: Exception) {
-            // Fallback sa local Room kapag offline o hindi pa na-setup ang route sa VPS
+            null
         }
-
-        val admin = adminDao.getAdmin()
-            ?: return@withContext AuthResult.Error("Admin account is not initialized.")
-
-        if (admin.mobileNumber != normalizedNumber || !PasswordHasher.verify(password, admin.passwordHash)) {
-            return@withContext AuthResult.Error("Invalid admin mobile number or password.")
-        }
-
-        AuthResult.Success(admin)
     }
 
 suspend fun updateAdminCredentials(
     newMobileNumber: String,
     newPassword: String
 ): AuthResult<AdminEntity> = withContext(Dispatchers.IO) {
-    ensureDefaultAdminSeeded()
     val normalizedNumber = newMobileNumber.trim()
     if (!isValidMobileNumber(normalizedNumber)) {
         return@withContext AuthResult.Error("Enter a valid mobile number (7 to 15 digits, e.g., 09171234567).")
@@ -206,7 +333,7 @@ suspend fun updateAdminCredentials(
         isDefaultPassword = false,
         updatedAt = System.currentTimeMillis()
     )
-    adminDao.updateAdmin(updated)
+    adminDao.upsertAdmin(updated)
     AuthResult.Success(updated)
 }
 

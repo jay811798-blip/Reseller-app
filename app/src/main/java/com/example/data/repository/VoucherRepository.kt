@@ -154,6 +154,9 @@ class VoucherRepository(
     suspend fun hydrateForReseller(reseller: ResellerEntity): Pair<ResellerEntity, RelaySyncSummary> =
         relaySync.hydrateForReseller(reseller)
 
+    suspend fun fetchLatestResellerProfiles(reseller: ResellerEntity): ResellerProfilesFetchResult =
+        relaySync.fetchLatestResellerProfiles(reseller)
+
     val adminSettingsFlow: Flow<AdminSettingsEntity?> = adminSettingsDao.observeSettings()
     val allPromosFlow: Flow<List<TicketPromoEntity>> = ticketPromoDao.observeAllPromos()
     val activePromosFlow: Flow<List<TicketPromoEntity>> = ticketPromoDao.observeActivePromos()
@@ -187,11 +190,7 @@ class VoucherRepository(
             seedMutex.withLock {
                 var settings = adminSettingsDao.getSettings()
                 if (settings == null) {
-                    if (ticketPromoDao.getGlobalFallbackCount() == 0) {
-                        ticketPromoDao.insertAll(defaultPromos())
-                    }
                     settings = AdminSettingsEntity(
-              
                         id = 1,
                         gcashAccountName = "SanRamon Hotspot Admin",
                         gcashNumber = "09171234567",
@@ -202,9 +201,6 @@ class VoucherRepository(
                     )
                     adminSettingsDao.upsertSettings(settings)
                 } else {
-                    if (ticketPromoDao.getGlobalFallbackCount() == 0) {
-                        ticketPromoDao.insertAll(defaultPromos())
-                    }
                     if (!settings.defaultPromosSeeded) {
                         settings = settings.copy(
                             defaultPromosSeeded = true,
@@ -228,17 +224,6 @@ class VoucherRepository(
                             updatedAt = System.currentTimeMillis()
                         )
                     )
-                } else {
-                    // Backfill per-barangay promos only for barangays without server-managed custom profiles
-                    val remotePromoBarangayIds = relaySync.lastRemotePromoBarangayIds
-                    val existingBarangays = barangayDao.getAllBarangays()
-                    existingBarangays.forEachIndexed { index, barangay ->
-                        if (barangay.id !in remotePromoBarangayIds &&
-                            ticketPromoDao.getCountForBarangay(barangay.id) == 0
-                        ) {
-                            ticketPromoDao.insertAll(samplePromosForBarangay(barangay.id, index))
-                        }
-                    }
                 }
                 // Repair any existing mojibake peso symbols (â‚± / â,± -> ₱) in place without resetting data
                 ticketPromoDao.repairPromoMojibake()

@@ -16,8 +16,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 data class AuthUiState(
-    val isDefaultAdminPasswordActive: Boolean = true,
-    val adminMobileNumber: String = AuthRepository.DEFAULT_ADMIN_NUMBER,
+    val isDefaultAdminPasswordActive: Boolean = false,
+    val adminMobileNumber: String = "",
     val registeredResellerCount: Int = 0,
     val activationCodes: List<ActivationCodeEntity> = emptyList(),
     val loggedInAdmin: AdminEntity? = null,
@@ -43,9 +43,7 @@ class AuthViewModel(
     val uiState: StateFlow<AuthUiState> = _uiState.asStateFlow()
 
     init {
-        viewModelScope.launch {
-            repository.ensureDefaultAdminSeeded()
-        }
+        refreshAdminCredentialsFromServer()
 
         viewModelScope.launch {
             combine(
@@ -57,13 +55,25 @@ class AuthViewModel(
             }.collect { (admin, resellerCount, codes) ->
                 _uiState.update { state ->
                     state.copy(
-                        isDefaultAdminPasswordActive = admin?.isDefaultPassword ?: true,
-                        adminMobileNumber = admin?.mobileNumber ?: AuthRepository.DEFAULT_ADMIN_NUMBER,
+                        isDefaultAdminPasswordActive = admin?.isDefaultPassword == true,
+                        adminMobileNumber = admin?.mobileNumber ?: state.adminMobileNumber,
                         registeredResellerCount = resellerCount,
                         activationCodes = codes,
                         loggedInAdmin = if (state.loggedInAdmin != null && admin != null) admin else state.loggedInAdmin
                     )
                 }
+            }
+        }
+    }
+
+    fun refreshAdminCredentialsFromServer() {
+        viewModelScope.launch {
+            val status = repository.syncAdminFromServer()
+            _uiState.update { state ->
+                state.copy(
+                    isDefaultAdminPasswordActive = status.isDefaultPasswordActive,
+                    adminMobileNumber = status.admin?.mobileNumber ?: state.adminMobileNumber
+                )
             }
         }
     }

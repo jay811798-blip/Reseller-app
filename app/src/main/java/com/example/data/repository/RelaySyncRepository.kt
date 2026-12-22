@@ -40,6 +40,24 @@ data class RelaySyncSummary(
     val reachedServer: Boolean = false
 )
 
+data class ResellerProfilesFetchResult(
+    val profiles: List<TicketPromoEntity> = emptyList(),
+    val matchedBarangay: BarangayEntity? = null,
+    val reachedServer: Boolean = false,
+    val errorMessage: String? = null
+)
+
+data class RemoteAdminState(
+    val mobile: String = "",
+    val password: String = "",
+    val hasPassword: Boolean = false,
+    val updatedAt: Long = 0L,
+    val reachedServer: Boolean = false
+) {
+    val hasCustomCredentials: Boolean
+        get() = hasPassword || password.isNotEmpty()
+}
+
 class RelaySyncRepository(
     private val database: AppDatabase,
     relayBaseUrl: String = ""
@@ -103,6 +121,40 @@ class RelaySyncRepository(
         }
     }
 
+    suspend fun fetchRemoteAdmin(): RemoteAdminState = withContext(Dispatchers.IO) {
+        val resp = httpRequest("GET", "/api/admin") ?: return@withContext RemoteAdminState(reachedServer = false)
+        if (resp.first !in 200..299 || resp.second.isBlank()) {
+            return@withContext RemoteAdminState(reachedServer = false)
+        }
+        runCatching {
+            val root = JSONObject(resp.second)
+            if (!root.optBoolean("ok", true)) {
+                return@runCatching RemoteAdminState(reachedServer = false)
+            }
+            val adminObj = root.optJSONObject("admin")
+            val mobile = adminObj?.optString("mobile").orEmpty()
+                .ifBlank { root.optString("mobile") }
+                .ifBlank { adminObj?.optString("mobileNumber").orEmpty() }
+                .trim()
+            val password = root.optString("password")
+                .ifBlank { adminObj?.optString("password").orEmpty() }
+            val hasPassword = (adminObj?.optBoolean("hasPassword", false) == true) ||
+                root.optBoolean("hasPassword", false) ||
+                password.isNotEmpty()
+            val updatedAt = parseTimestamp(
+                adminObj?.opt("updatedAt") ?: root.opt("updatedAt"),
+                System.currentTimeMillis()
+            )
+            RemoteAdminState(
+                mobile = mobile,
+                password = password,
+                hasPassword = hasPassword,
+                updatedAt = updatedAt,
+                reachedServer = true
+            )
+        }.getOrDefault(RemoteAdminState(reachedServer = false))
+    }
+
     suspend fun hydrateForReseller(reseller: ResellerEntity): Pair<ResellerEntity, RelaySyncSummary> =
         withContext(Dispatchers.IO) {
             syncMutex.withLock {
@@ -137,6 +189,79 @@ class RelaySyncRepository(
                 refreshed to summary
             }
         }
+
+    suspend fun fetchLatestResellerProfiles(reseller: ResellerEntity): ResellerProfilesFetchResult =
+        withContext(Dispatchers.IO) {
+            syncMutex.withLock {
+                val (barangayCount, _, brReached) = hydrateBarangaysAndPromos()
+                if (!brReached) {
+                    return@withLock ResellerProfilesFetchResult(
+                        profiles = emptyList(),
+                        matchedBarangay = null,
+                        reachedServer = false,
+                        errorMessage = "Unable to load latest ticket prices. Check your connection and tap Retry."
+                    )
+                }
+
+                // Refresh reseller record if barangay assignment was missing locally
+                var latestReseller = resellerDao.findByMobileNumber(reseller.mobileNumber) ?: reseller
+                if (latestReseller.originBarangay.isBlank() && latestReseller.barangayId == null) {
+                    hydrateResellers()
+                    latestReseller = resellerDao.findByMobileNumber(reseller.mobileNumber) ?: latestReseller
+                }
+
+                val matchedBarangay = resolveBarangayForReseller(latestReseller)
+                if (matchedBarangay == null) {
+                    val msg = if (barangayCount == 0) {
+                        "No barangay ticket profiles found on the server yet."
+                    } else if (latestReseller.originBarangay.isNotBlank()) {
+                        "Barangay \"${latestReseller.originBarangay}\" was not found on the server."
+                    } else {
+                        "No barangay is assigned to your account yet."
+                    }
+                    return@withLock ResellerProfilesFetchResult(
+                        profiles = emptyList(),
+                        matchedBarangay = null,
+                        reachedServer = true,
+                        errorMessage = msg
+                    )
+                }
+
+                if (latestReseller.barangayId != matchedBarangay.id || latestReseller.originBarangay.isBlank()) {
+                    resellerDao.updateReseller(
+                        latestReseller.copy(
+                            barangayId = matchedBarangay.id,
+                            originBarangay = matchedBarangay.originLabel.ifBlank { matchedBarangay.name }
+                        )
+                    )
+                }
+
+                // Only emit server-confirmed profiles for this barangay — never hardcoded defaults
+                val serverPromos = if (matchedBarangay.id in lastRemotePromoBarangayIds) {
+                    ticketPromoDao.getPromosForBarangay(matchedBarangay.id).filter { it.isActive }
+                } else {
+                    emptyList()
+                }
+
+                ResellerProfilesFetchResult(
+                    profiles = serverPromos,
+                    matchedBarangay = matchedBarangay,
+                    reachedServer = true,
+                    errorMessage = null
+                )
+            }
+        }
+
+    private suspend fun resolveBarangayForReseller(reseller: ResellerEntity): BarangayEntity? {
+        if (reseller.originBarangay.isNotBlank()) {
+            findBarangayLocal("", reseller.originBarangay)?.let { return it }
+        }
+        val localId = reseller.barangayId
+        if (localId != null) {
+            barangayDao.getAllBarangays().firstOrNull { it.id == localId }?.let { return it }
+        }
+        return null
+    }
 
     suspend fun uploadImageIfLocal(pathOrUrl: String?): String? = withContext(Dispatchers.IO) {
         val clean = pathOrUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return@withContext null
@@ -478,14 +603,8 @@ class RelaySyncRepository(
 
                 val parsedRemotePromos = extractPromoArray(item, barangayId)
                 if (parsedRemotePromos != null) {
-                    val hasCustomFlag = item.optBoolean("hasCustomPromos", false) ||
-                        item.optBoolean("promosSynced", false) ||
-                        item.optBoolean("customPromos", false)
-                    val shouldReconcile = parsedRemotePromos.isNotEmpty() || hasCustomFlag
-                    if (shouldReconcile) {
-                        syncedPromoBarangayIds.add(barangayId)
-                        promoCount += reconcileBarangayPromos(barangayId, parsedRemotePromos)
-                    }
+                    syncedPromoBarangayIds.add(barangayId)
+                    promoCount += reconcileBarangayPromos(barangayId, parsedRemotePromos)
                 }
             }
             if (syncedPromoBarangayIds.isNotEmpty()) {
