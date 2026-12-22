@@ -509,6 +509,7 @@ class DashboardViewModel(
             _uiState.update { it.copy(isSyncing = true) }
             val brResult = runCatching { repository.hydrateBarangaysOnly() }
             val resResult = runCatching { repository.hydrateResellersOnly() }
+            runCatching { repository.hydrateActivationCodesOnly() }
             val (barangays, promos, brReached) = brResult.getOrDefault(Triple(0, 0, false))
             val (_, resReached) = resResult.getOrDefault(0 to false)
             val reached = brReached || resReached

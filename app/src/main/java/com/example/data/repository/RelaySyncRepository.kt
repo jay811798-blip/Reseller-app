@@ -583,7 +583,8 @@ class RelaySyncRepository(
 
     suspend fun updateResellerCommissionOnServer(
         mobileNumber: String,
-        commission: Double
+        commission: Double,
+        allowExplicitZero: Boolean = true
     ): ServerCommissionUpdateResult = withContext(Dispatchers.IO) {
         val cleanMobile = mobileNumber.trim()
         if (cleanMobile.isEmpty()) {
@@ -641,7 +642,7 @@ class RelaySyncRepository(
             val safeCommission = CommissionHelper.mergeCommission(
                 existing = existing?.commissionRate,
                 incoming = parsedCommission ?: commission,
-                allowExplicitZero = true
+                allowExplicitZero = allowExplicitZero
             )
             val savedReseller = if (existing != null) {
                 val updated = existing.copy(
@@ -798,6 +799,7 @@ class RelaySyncRepository(
                         .put("isUsed", c.isUsed)
                         .put("presetCommissionRate", c.presetCommissionRate)
                         .put("originBarangay", c.originBarangay)
+                        .put("barangay", c.originBarangay)
                         .put("createdBy", c.createdBy)
                         .put("createdAt", c.createdAt)
                         .put("usedByResellerName", c.usedByResellerName ?: JSONObject.NULL)
@@ -1163,10 +1165,10 @@ class RelaySyncRepository(
         return promoCount
     }
 
-    private suspend fun hydrateActivationCodes(): Pair<Int, Boolean> {
-        val resp = httpRequest("GET", "/api/activation-codes") ?: return 0 to false
-        if (resp.first !in 200..299 || resp.second.isBlank()) return 0 to false
-        return runCatching {
+    suspend fun hydrateActivationCodes(): Pair<Int, Boolean> = withContext(Dispatchers.IO) {
+        val resp = httpRequest("GET", "/api/activation-codes") ?: return@withContext 0 to false
+        if (resp.first !in 200..299 || resp.second.isBlank()) return@withContext 0 to false
+        runCatching {
             val root = JSONObject(resp.second)
             if (!root.optBoolean("ok", true)) return@runCatching 0 to false
             val arr = root.optJSONArray("codes") ?: return@runCatching 0 to true
@@ -1179,11 +1181,21 @@ class RelaySyncRepository(
                 val barangay = if (origin.isNotBlank()) barangayDao.findByName(origin) else null
                 val existing = activationCodeDao.findByCode(code)
                 val isUsed = c.optBoolean("isUsed", existing?.isUsed ?: false)
+                val parsedPreset = CommissionHelper.parseCommissionValue(c.opt("presetCommissionRate"))
+                    ?.takeIf { it > 0.0 }
+                    ?: CommissionHelper.parseCommission(c)?.takeIf { it > 0.0 }
+                    ?: CommissionHelper.parseCommissionValue(c.opt("presetCommissionRate"))
+                    ?: CommissionHelper.parseCommission(c)
+                val safePreset = CommissionHelper.mergeCommission(
+                    existing = existing?.presetCommissionRate,
+                    incoming = parsedPreset,
+                    allowExplicitZero = false
+                )
                 val entity = ActivationCodeEntity(
                     id = existing?.id ?: 0L,
                     code = code,
                     isUsed = isUsed,
-                    presetCommissionRate = c.optDouble("presetCommissionRate", existing?.presetCommissionRate ?: 0.0),
+                    presetCommissionRate = safePreset,
                     barangayId = barangay?.id ?: existing?.barangayId,
                     originBarangay = barangay?.originLabel ?: origin.ifBlank { existing?.originBarangay.orEmpty() },
                     createdBy = c.optString("createdBy").ifBlank { existing?.createdBy ?: "Admin" },

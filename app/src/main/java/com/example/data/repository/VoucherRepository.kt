@@ -157,6 +157,8 @@ class VoucherRepository(
 
     suspend fun hydrateGcashOnly(): Boolean = relaySync.hydrateGcashFromServer()
 
+    suspend fun hydrateActivationCodesOnly(): Pair<Int, Boolean> = relaySync.hydrateActivationCodes()
+
     suspend fun hydrateForReseller(reseller: ResellerEntity): Pair<ResellerEntity, RelaySyncSummary> =
         relaySync.hydrateForReseller(reseller)
 

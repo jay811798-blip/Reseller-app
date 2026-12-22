@@ -421,6 +421,9 @@ suspend fun updateAdminCredentials(
         return@withContext AuthResult.Error(INVALID_ACTIVATION_CODE_MESSAGE)
     }
 
+    // Always pull latest activation codes from VPS before validating/redeeming (supports Clear Data / fresh installs)
+    runCatching { relaySync.hydrateActivationCodes() }
+
     val codeEntity = activationCodeDao.findByCode(normalizedCode)
     if (codeEntity == null || codeEntity.isUsed) {
         return@withContext AuthResult.Error(INVALID_ACTIVATION_CODE_MESSAGE)
@@ -469,6 +472,7 @@ suspend fun updateAdminCredentials(
             payloadObj.put("commission", commissionRate)
             payloadObj.put("commissionPercent", commissionRate)
             payloadObj.put("commissionRate", commissionRate)
+            payloadObj.put("presetCommissionRate", commissionRate)
         }
         val payload = payloadObj.toString()
 
@@ -496,16 +500,16 @@ suspend fun updateAdminCredentials(
         return@withContext AuthResult.Error("Relay sync error ($baseUrl): ${e.javaClass.simpleName}: ${e.message}")
     }
 
-    return@withContext try {
+    val localResult = try {
         database.withTransaction {
             val freshCode = activationCodeDao.findByCode(normalizedCode)
             if (freshCode == null || freshCode.isUsed) {
-                return@withTransaction AuthResult.Error(INVALID_ACTIVATION_CODE_MESSAGE)
+                return@withTransaction null to AuthResult.Error(INVALID_ACTIVATION_CODE_MESSAGE)
             }
 
             val freshExisting = resellerDao.findByMobileNumber(normalizedNumber)
             if (freshExisting != null) {
-                return@withTransaction AuthResult.Error("This mobile number is already registered.")
+                return@withTransaction null to AuthResult.Error("This mobile number is already registered.")
             }
 
             val reseller = ResellerEntity(
@@ -530,13 +534,53 @@ suspend fun updateAdminCredentials(
                 throw IllegalStateException("Activation code redemption conflict")
             }
 
-            AuthResult.Success(reseller.copy(id = insertedId))
+            val redeemedCode = freshCode.copy(
+                isUsed = true,
+                usedByResellerId = insertedId,
+                usedByResellerName = trimmedName,
+                usedByMobileNumber = normalizedNumber,
+                usedAt = now
+            )
+            redeemedCode to AuthResult.Success(reseller.copy(id = insertedId))
         }
     } catch (_: SQLiteConstraintException) {
-        AuthResult.Error("This mobile number is already registered.")
+        return@withContext AuthResult.Error("This mobile number is already registered.")
     } catch (_: IllegalStateException) {
-        AuthResult.Error(INVALID_ACTIVATION_CODE_MESSAGE)
+        return@withContext AuthResult.Error(INVALID_ACTIVATION_CODE_MESSAGE)
     }
+
+    val redeemedCode = localResult.first
+    val authResult = localResult.second
+    if (authResult !is AuthResult.Success) {
+        return@withContext authResult
+    }
+
+    var savedReseller = authResult.data
+    // Sync redeemed activation code (including presetCommissionRate) to VPS immediately
+    if (redeemedCode != null) {
+        runCatching { relaySync.pushActivationCodesToServer(listOf(redeemedCode)) }
+    }
+    // Persist non-zero preset commission directly via PATCH /api/resellers/{mobile}/commission
+    if (commissionRate > 0.0) {
+        val patchResult = runCatching {
+            relaySync.updateResellerCommissionOnServer(
+                mobileNumber = normalizedNumber,
+                commission = commissionRate,
+                allowExplicitZero = false
+            )
+        }.getOrNull()
+        val confirmedReseller = patchResult?.takeIf { it.ok }?.reseller
+        if (confirmedReseller != null) {
+            val safeCommission = CommissionHelper.mergeCommission(
+                existing = commissionRate,
+                incoming = confirmedReseller.commissionRate,
+                allowExplicitZero = false
+            )
+            savedReseller = confirmedReseller.copy(commissionRate = safeCommission)
+        }
+    }
+
+    return@withContext AuthResult.Success(savedReseller)
 }
 
     
