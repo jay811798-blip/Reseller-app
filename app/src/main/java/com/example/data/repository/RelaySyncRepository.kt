@@ -376,12 +376,23 @@ class RelaySyncRepository(
     suspend fun pushOrderApprovalToServer(order: VoucherOrderEntity) = withContext(Dispatchers.IO) {
         val synced = if (order.remoteId.isBlank()) pushOrderToServer(order) else order
         val targetId = synced.remoteId.ifBlank { return@withContext }
+        val summary = buildOrderSummaryFields(synced)
         val arr = JSONArray()
         synced.codesList().forEach { arr.put(it) }
+        val voucherDetailsArr = buildVoucherDetailsArray(synced, summary, forApproval = true)
         val payload = JSONObject()
             .put("vouchers", arr)
+            .put("voucherDetails", voucherDetailsArr)
             .put("generatedCodes", synced.generatedCodes)
             .put("batchItemsJson", synced.batchItemsJson)
+            .put("qty", summary.qty)
+            .put("quantity", summary.qty)
+            .put("amount", summary.amount)
+            .put("totalPrice", summary.amount)
+            .put("unitPrice", summary.unitPrice)
+            .put("promoName", summary.promoName)
+            .put("promoTitle", summary.promoName)
+            .put("profile", summary.profile)
             .put("mikrotikComment", synced.mikrotikComment)
             .put("hotspotHeaderName", synced.hotspotHeaderName)
             .put("approvedAt", synced.approvedAt ?: System.currentTimeMillis())
@@ -1319,12 +1330,29 @@ class RelaySyncRepository(
         }
 
         val codes = extractCodes(obj)
+        val voucherDetails = extractVoucherDetails(obj)
+        val codedDetails = voucherDetails.filter { it.code.isNotEmpty() }
+        val distinctDetailPrices = voucherDetails.map { it.price }.filter { it > 0.0 }.distinct()
+        val distinctDetailPromos = voucherDetails.map { it.promo }.filter { it.isNotBlank() && !it.equals("Ticket Promo", ignoreCase = true) }.distinct()
+        val distinctDetailProfiles = voucherDetails.map { it.profile }.filter { it.isNotBlank() }.distinct()
         val unitPrice = (optFiniteDouble(obj, "unitPrice") ?: optFiniteDouble(obj, "price"))
-            ?.takeIf { it > 0.0 } ?: 0.0
-        val quantity = obj.optInt("quantity", obj.optInt("qty", codes.size.coerceAtLeast(1)))
-        val rawTotalPrice = optFiniteDouble(obj, "totalPrice") ?: optFiniteDouble(obj, "grossTotal")
+            ?.takeIf { it > 0.0 }
+            ?: distinctDetailPrices.singleOrNull()
+            ?: 0.0
+        val rawQty = obj.optInt("quantity", obj.optInt("qty", 0))
+        val quantity = when {
+            rawQty > 0 -> rawQty
+            codedDetails.isNotEmpty() -> codedDetails.size
+            codes.isNotEmpty() -> codes.size
+            else -> 1
+        }
+        val rawTotalPrice = optFiniteDouble(obj, "totalPrice")
+            ?: optFiniteDouble(obj, "grossTotal")
+            ?: optFiniteDouble(obj, "amount")
+        val detailsPriceSum = codedDetails.sumOf { it.price }.takeIf { it > 0.0 }
         val totalPrice = when {
             rawTotalPrice != null && rawTotalPrice > 0.0 -> rawTotalPrice
+            detailsPriceSum != null -> detailsPriceSum
             unitPrice > 0.0 && quantity > 0 -> unitPrice * quantity
             else -> 0.0
         }
@@ -1340,8 +1368,11 @@ class RelaySyncRepository(
         val redeemedCount = obj.optInt("redeemedCount", extractUsedCount(obj))
         val mikrotikComment = obj.optString("mikrotikComment").ifBlank { obj.optString("comment") }
         val rawPromoTitle = obj.optString("promoTitle")
+            .ifBlank { obj.optString("promoName") }
             .ifBlank { obj.optString("promo") }
             .ifBlank { obj.optString("title") }
+            .ifBlank { distinctDetailPromos.singleOrNull().orEmpty() }
+            .ifBlank { distinctDetailPromos.joinToString(" + ") }
         val normalizedPromoTitle = VoucherOrderEntity.normalizePesoText(rawPromoTitle).trim()
         val isGenericPromoTitle = normalizedPromoTitle.isBlank() ||
             normalizedPromoTitle.equals("Ticket Promo", ignoreCase = true)
@@ -1351,13 +1382,31 @@ class RelaySyncRepository(
             unitPrice > 0.0 -> VoucherRepository.formatPromoLabel(unitPrice, normalizedPromoTitle)
             else -> normalizedPromoTitle
         }
+        val serverProfile = obj.optString("mikrotikProfile")
+            .ifBlank { obj.optString("profile") }
+            .ifBlank { distinctDetailProfiles.joinToString(", ") }
+            .trim()
         val rawProofUrl = obj.optString("receiptImagePath")
             .ifBlank { obj.optString("receiptImageUrl") }
             .ifBlank { obj.optString("proofUrl") }
             .ifBlank { obj.optString("receiptUrl") }
             .ifBlank { obj.optString("paymentProofUrl") }
         val proofPath = resolveImageUrl(rawProofUrl, baseUrl)
-        val batchItemsJson = extractBatchItemsJson(obj)
+        val fallbackBatchItemsJson = extractBatchItemsJson(obj)
+        val voucherDetailsBatchJson = buildBatchItemsJsonFromVoucherDetails(
+            details = voucherDetails,
+            fallbackUnitPrice = unitPrice,
+            fallbackPromo = promoTitle,
+            fallbackProfile = serverProfile,
+            commissionPercent = commissionPercent,
+            codesFallback = codes
+        )
+        val batchItemsJson = when {
+            codedDetails.isNotEmpty() && voucherDetailsBatchJson.isNotBlank() -> voucherDetailsBatchJson
+            fallbackBatchItemsJson.isNotBlank() -> fallbackBatchItemsJson
+            voucherDetailsBatchJson.isNotBlank() -> voucherDetailsBatchJson
+            else -> ""
+        }
 
         val match = (if (remoteId.isNotBlank()) voucherOrderDao.findByRemoteId(remoteId) else null)
             ?: cachedOrders.firstOrNull { local ->
@@ -1426,7 +1475,7 @@ class RelaySyncRepository(
                     barangayId = barangay?.id ?: match.barangayId,
                     originBarangay = barangay?.originLabel ?: barangayName.ifBlank { match.originBarangay },
                     promoTitle = mergedPromoTitle,
-                    mikrotikProfile = obj.optString("mikrotikProfile").ifBlank { match.mikrotikProfile },
+                    mikrotikProfile = serverProfile.ifBlank { match.mikrotikProfile },
                     unitPrice = mergedUnitPrice,
                     quantity = if (quantity > 0) quantity else match.quantity,
                     redeemedCount = maxOf(match.redeemedCount, redeemedCount),
@@ -1457,7 +1506,7 @@ class RelaySyncRepository(
                     originBarangay = barangay?.originLabel ?: barangayName,
                     promoId = obj.optLong("promoId", 0L),
                     promoTitle = promoTitle,
-                    mikrotikProfile = obj.optString("mikrotikProfile").ifBlank { obj.optString("profile") },
+                    mikrotikProfile = serverProfile,
                     unitPrice = unitPrice,
                     quantity = quantity,
                     redeemedCount = redeemedCount,
@@ -1484,9 +1533,222 @@ class RelaySyncRepository(
         }
     }
 
+    private data class OrderSummaryFields(
+        val qty: Int,
+        val amount: Double,
+        val unitPrice: Double,
+        val promoName: String,
+        val profile: String
+    )
+
+    private data class VoucherDetailDto(
+        val code: String,
+        val price: Double,
+        val promo: String,
+        val profile: String
+    )
+
+    private fun buildOrderSummaryFields(order: VoucherOrderEntity): OrderSummaryFields {
+        val items = order.lineItems()
+        val itemsQty = items.sumOf { it.quantity.coerceAtLeast(0) }
+        val qty = if (order.quantity > 0) order.quantity else itemsQty
+        val itemsAmount = items.sumOf {
+            when {
+                it.lineTotal.isFinite() && it.lineTotal > 0.0 -> it.lineTotal
+                it.unitPrice.isFinite() && it.unitPrice > 0.0 && it.quantity > 0 -> it.unitPrice * it.quantity
+                else -> 0.0
+            }
+        }
+        val amount = if (order.totalPrice.isFinite() && order.totalPrice > 0.0) order.totalPrice else itemsAmount
+        val unitPrice = when {
+            items.size == 1 && items.first().unitPrice.isFinite() && items.first().unitPrice > 0.0 ->
+                items.first().unitPrice
+            order.unitPrice.isFinite() && order.unitPrice > 0.0 -> order.unitPrice
+            items.size == 1 && qty > 0 && amount > 0.0 -> amount / qty
+            else -> 0.0
+        }
+        val rawTitle = VoucherOrderEntity.normalizePesoText(order.promoTitle).trim()
+        val promoName = when {
+            rawTitle.isNotBlank() && !rawTitle.equals("Ticket Promo", ignoreCase = true) -> rawTitle
+            items.size == 1 -> VoucherOrderEntity.normalizePesoText(items.first().promoTitle).trim().ifBlank { rawTitle }
+            items.isNotEmpty() -> items.joinToString(" + ") { item ->
+                val cleanPromo = VoucherOrderEntity.normalizePesoText(item.promoTitle).trim()
+                "${item.quantity}x $cleanPromo"
+            }
+            else -> rawTitle
+        }
+        val profile = order.mikrotikProfile.trim().ifBlank {
+            items.map { it.mikrotikProfile.trim() }.filter { it.isNotEmpty() }.distinct().joinToString(", ")
+        }
+        return OrderSummaryFields(
+            qty = qty,
+            amount = amount,
+            unitPrice = unitPrice,
+            promoName = promoName,
+            profile = profile
+        )
+    }
+
+    private fun buildVoucherDetailsArray(
+        order: VoucherOrderEntity,
+        summary: OrderSummaryFields,
+        forApproval: Boolean
+    ): JSONArray {
+        val arr = JSONArray()
+        if (forApproval) {
+            val seenCodes = mutableSetOf<String>()
+            order.stubEntries().forEach { entry ->
+                val code = entry.code.trim()
+                if (code.isEmpty() || !seenCodes.add(code)) return@forEach
+                val price = if (entry.unitPrice.isFinite() && entry.unitPrice > 0.0) entry.unitPrice else summary.unitPrice
+                val promo = VoucherOrderEntity.normalizePesoText(entry.promoTitle).trim()
+                    .takeUnless { it.isBlank() || it.equals("Ticket Promo", ignoreCase = true) }
+                    ?: summary.promoName
+                val profile = entry.mikrotikProfile.trim()
+                    .takeUnless { it.isBlank() || (it == "default" && summary.profile.isNotBlank() && summary.profile != "default") }
+                    ?: summary.profile
+                arr.put(
+                    JSONObject()
+                        .put("code", code)
+                        .put("price", price)
+                        .put("promo", promo)
+                        .put("profile", profile)
+                )
+            }
+            order.codesList().forEach { rawCode ->
+                val code = rawCode.trim()
+                if (code.isEmpty() || !seenCodes.add(code)) return@forEach
+                arr.put(
+                    JSONObject()
+                        .put("code", code)
+                        .put("price", summary.unitPrice)
+                        .put("promo", summary.promoName)
+                        .put("profile", summary.profile)
+                )
+            }
+        } else {
+            val items = order.lineItems()
+            if (items.isEmpty()) {
+                arr.put(
+                    JSONObject()
+                        .put("code", "")
+                        .put("price", summary.unitPrice)
+                        .put("promo", summary.promoName)
+                        .put("profile", summary.profile)
+                )
+            } else {
+                items.forEach { item ->
+                    val price = if (item.unitPrice.isFinite() && item.unitPrice > 0.0) item.unitPrice else summary.unitPrice
+                    val promo = VoucherOrderEntity.normalizePesoText(item.promoTitle).trim()
+                        .takeUnless { it.isBlank() || it.equals("Ticket Promo", ignoreCase = true) }
+                        ?: summary.promoName
+                    val profile = item.mikrotikProfile.trim().ifBlank { summary.profile }
+                    val itemCodes = item.generatedCodes.map { it.trim() }.filter { it.isNotEmpty() }
+                    if (itemCodes.isNotEmpty()) {
+                        itemCodes.forEach { code ->
+                            arr.put(
+                                JSONObject()
+                                    .put("code", code)
+                                    .put("price", price)
+                                    .put("promo", promo)
+                                    .put("profile", profile)
+                            )
+                        }
+                    } else {
+                        arr.put(
+                            JSONObject()
+                                .put("code", "")
+                                .put("price", price)
+                                .put("promo", promo)
+                                .put("profile", profile)
+                        )
+                    }
+                }
+            }
+        }
+        return arr
+    }
+
+    private fun extractVoucherDetails(obj: JSONObject): List<VoucherDetailDto> {
+        val arr = obj.optJSONArray("voucherDetails") ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val code = item.optString("code").ifBlank { item.optString("name") }.trim()
+                val price = (optFiniteDouble(item, "price") ?: optFiniteDouble(item, "unitPrice"))
+                    ?.takeIf { it >= 0.0 } ?: 0.0
+                val promo = VoucherOrderEntity.normalizePesoText(
+                    item.optString("promo")
+                        .ifBlank { item.optString("promoName") }
+                        .ifBlank { item.optString("promoTitle") }
+                        .ifBlank { item.optString("title") }
+                ).trim()
+                val profile = item.optString("profile")
+                    .ifBlank { item.optString("mikrotikProfile") }
+                    .trim()
+                add(VoucherDetailDto(code = code, price = price, promo = promo, profile = profile))
+            }
+        }
+    }
+
+    private fun buildBatchItemsJsonFromVoucherDetails(
+        details: List<VoucherDetailDto>,
+        fallbackUnitPrice: Double,
+        fallbackPromo: String,
+        fallbackProfile: String,
+        commissionPercent: Double,
+        codesFallback: List<String>
+    ): String {
+        if (details.isEmpty()) return ""
+        val byCode = details.filter { it.code.isNotEmpty() }.associateBy { it.code }
+        val ordered = if (codesFallback.isNotEmpty() && byCode.isNotEmpty()) {
+            codesFallback.map { code ->
+                byCode[code] ?: VoucherDetailDto(
+                    code = code,
+                    price = fallbackUnitPrice,
+                    promo = fallbackPromo,
+                    profile = fallbackProfile
+                )
+            }
+        } else {
+            details
+        }
+        val grouped = LinkedHashMap<Triple<String, Double, String>, MutableList<String>>()
+        ordered.forEach { d ->
+            val resolvedPrice = if (d.price > 0.0) d.price else fallbackUnitPrice
+            val resolvedPromo = d.promo.takeUnless { it.isBlank() || it.equals("Ticket Promo", ignoreCase = true) }
+                ?: fallbackPromo
+            val resolvedProfile = d.profile.ifBlank { fallbackProfile }
+            val key = Triple(resolvedPromo, resolvedPrice, resolvedProfile)
+            val list = grouped.getOrPut(key) { mutableListOf() }
+            if (d.code.isNotEmpty()) list.add(d.code)
+        }
+        val lineItems = grouped.entries.map { (key, groupCodes) ->
+            val (promo, price, profile) = key
+            val qty = if (groupCodes.isNotEmpty()) groupCodes.size else 1
+            val lineTotal = price * qty
+            val discount = lineTotal * (commissionPercent.coerceIn(0.0, 100.0) / 100.0)
+            OrderLineItem(
+                promoId = 0L,
+                promoTitle = promo,
+                promoDuration = VoucherOrderEntity.extractDurationLabel(promo),
+                mikrotikProfile = profile,
+                unitPrice = price,
+                quantity = qty,
+                lineTotal = lineTotal,
+                discountAmount = discount,
+                netAmountToPay = (lineTotal - discount).coerceAtLeast(0.0),
+                generatedCodes = groupCodes
+            )
+        }
+        return if (lineItems.isNotEmpty()) VoucherOrderEntity.encodeLineItems(lineItems) else ""
+    }
+
     private fun orderToJson(order: VoucherOrderEntity): JSONObject {
+        val summary = buildOrderSummaryFields(order)
         val codesArr = JSONArray()
         order.codesList().forEach { codesArr.put(it) }
+        val voucherDetailsArr = buildVoucherDetailsArray(order, summary, forApproval = false)
         return JSONObject()
             .apply { if (order.remoteId.isNotBlank()) put("id", order.remoteId) }
             .put("resellerName", order.resellerName)
@@ -1495,12 +1757,16 @@ class RelaySyncRepository(
             .put("barangay", order.originBarangay)
             .put("originBarangay", order.originBarangay)
             .put("promoId", order.promoId)
-            .put("promoTitle", VoucherOrderEntity.normalizePesoText(order.promoTitle))
-            .put("mikrotikProfile", order.mikrotikProfile)
-            .put("unitPrice", order.unitPrice)
-            .put("quantity", order.quantity)
+            .put("promoTitle", summary.promoName)
+            .put("promoName", summary.promoName)
+            .put("mikrotikProfile", summary.profile)
+            .put("profile", summary.profile)
+            .put("unitPrice", summary.unitPrice)
+            .put("qty", summary.qty)
+            .put("quantity", summary.qty)
             .put("redeemedCount", order.redeemedCount)
-            .put("totalPrice", order.totalPrice)
+            .put("amount", summary.amount)
+            .put("totalPrice", summary.amount)
             .put("commissionPercent", order.commissionPercent)
             .put("discountAmount", order.discountAmount)
             .put("netAmountToPay", order.netAmountToPay)
@@ -1509,6 +1775,7 @@ class RelaySyncRepository(
             .put("receiptImagePath", resolveImageUrl(order.receiptImagePath, baseUrl).orEmpty())
             .put("status", order.status)
             .put("vouchers", codesArr)
+            .put("voucherDetails", voucherDetailsArr)
             .put("generatedCodes", order.generatedCodes)
             .put("mikrotikComment", order.mikrotikComment)
             .put("hotspotHeaderName", order.hotspotHeaderName)

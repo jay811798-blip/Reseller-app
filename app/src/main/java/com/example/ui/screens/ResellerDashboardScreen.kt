@@ -1902,7 +1902,14 @@ private fun MyTicketsTab(
                             val headerName = order.hotspotHeaderName.ifBlank {
                                 AdminSettingsEntity.DEFAULT_HOTSPOT_HEADER
                             }
-                            val stubEntries = remember(order.id, order.batchItemsJson, order.generatedCodes, order.unitPrice) {
+                            val stubEntries = remember(
+                                order.id,
+                                order.batchItemsJson,
+                                order.generatedCodes,
+                                order.unitPrice,
+                                order.promoTitle,
+                                order.mikrotikProfile
+                            ) {
                                 runCatching { order.stubEntries() }.getOrDefault(emptyList())
                             }
                             val commentLabel = order.mikrotikComment.ifBlank { "vc-${order.id}" }
@@ -1940,20 +1947,26 @@ private fun MyTicketsTab(
                                         modifier = Modifier.testTag("voucher_stubs_preview_${order.id}")
                                     ) {
                                         visibleEntries.forEachIndexed { idx, entry ->
-                                            val safePrice = if (entry.unitPrice.isFinite() && entry.unitPrice >= 0.0) {
-                                                entry.unitPrice
-                                            } else {
-                                                0.0
+                                            val safePrice = when {
+                                                entry.unitPrice.isFinite() && entry.unitPrice > 0.0 -> entry.unitPrice
+                                                order.unitPrice.isFinite() && order.unitPrice >= 0.0 -> order.unitPrice
+                                                else -> 0.0
                                             }
                                             val stubPriceLabel = "PHP ${"%.2f".format(Locale.US, safePrice)}"
+                                            val stubPromoLabel = entry.promoTitle
+                                                .ifBlank { order.promoTitle }
+                                                .ifBlank { "Ticket Promo" }
                                             val stubDuration = VoucherOrderEntity
-                                                .extractDurationLabel(entry.promoTitle)
-                                                .ifBlank { entry.promoTitle.ifBlank { order.promoTitle } }
+                                                .extractDurationLabel(stubPromoLabel)
+                                                .ifBlank { stubPromoLabel }
+                                            val stubProfileFooter = entry.mikrotikProfile
+                                                .takeUnless { it.isBlank() || (it == "default" && order.mikrotikProfile.isBlank()) }
+                                                ?: order.mikrotikProfile
                                             VoucherStubCard(
                                                 hotspotHeaderName = headerName,
                                                 priceLabel = stubPriceLabel,
                                                 voucherCode = entry.code,
-                                                mikrotikComment = commentLabel,
+                                                mikrotikComment = stubProfileFooter.ifBlank { "" },
                                                 indexNumber = idx + 1,
                                                 promoDuration = stubDuration,
                                                 originBarangay = order.originBarangay,
