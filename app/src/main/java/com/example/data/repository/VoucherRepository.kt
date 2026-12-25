@@ -186,6 +186,11 @@ class VoucherRepository(
     suspend fun fetchLatestResellerProfiles(reseller: ResellerEntity): ResellerProfilesFetchResult =
         relaySync.fetchLatestResellerProfiles(reseller)
 
+    suspend fun fetchResellerMonthlyReport(
+        reseller: ResellerEntity,
+        month: MonthYearKey
+    ): ResellerMonthlyReportResult = relaySync.fetchResellerMonthlyReport(reseller, month)
+
     val adminSettingsFlow: Flow<AdminSettingsEntity?> = adminSettingsDao.observeSettings()
     val allPromosFlow: Flow<List<TicketPromoEntity>> = ticketPromoDao.observeAllPromos()
     val activePromosFlow: Flow<List<TicketPromoEntity>> = ticketPromoDao.observeActivePromos()

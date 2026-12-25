@@ -13,11 +13,14 @@ import com.example.data.local.entity.VoucherCodeEntity
 import com.example.data.local.entity.VoucherOrderEntity
 import com.example.data.repository.AuthResult
 import com.example.data.repository.CartItemRequest
+import com.example.data.repository.MonthYearKey
+import com.example.data.repository.MonthlySummaryStats
 import com.example.data.repository.PromoDraft
 import com.example.data.repository.VoucherRepository
 import com.example.util.BluetoothPrinterDevice
 import com.example.util.CommissionHelper
 import com.example.util.EscPosThermalPrinter
+import com.example.util.ResellerSessionStore
 import com.example.util.StorageHelper
 import com.example.util.ThermalPaperWidth
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -77,7 +80,12 @@ data class DashboardUiState(
     val approvingOrderIds: Set<Long> = emptySet(),
     val orderDraft: OrderDraftState = OrderDraftState(),
     val isDeletingBarangay: Boolean = false,
-    val deleteBarangayError: String? = null
+    val deleteBarangayError: String? = null,
+    val isLoadingResellerReport: Boolean = false,
+    val resellerMonthlyReportSummary: MonthlySummaryStats? = null,
+    val resellerMonthlyReportMonthKey: String? = null,
+    val resellerMonthlyReportPurgedCount: Int = 0,
+    val resellerMonthlyReportError: String? = null
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -178,8 +186,11 @@ class DashboardViewModel(
         if (isSwitchingOrClearing) {
             resellerProfilesFetchSeq++
             lastLoadedProfilesResellerId = null
-            if (resellerId == null && context != null) {
-                clearPersistedOrderDraft(context)
+            if (resellerId == null) {
+                ResellerSessionStore.clearSession()
+                if (context != null) {
+                    clearPersistedOrderDraft(context)
+                }
             }
         }
         _uiState.update { state ->
@@ -194,7 +205,12 @@ class DashboardViewModel(
                     resellerProfiles = emptyList(),
                     isLoadingProfiles = true,
                     profilesLoadError = null,
-                    orderDraft = OrderDraftState()
+                    orderDraft = OrderDraftState(),
+                    isLoadingResellerReport = false,
+                    resellerMonthlyReportSummary = null,
+                    resellerMonthlyReportMonthKey = null,
+                    resellerMonthlyReportPurgedCount = 0,
+                    resellerMonthlyReportError = null
                 )
             }
         }
@@ -1838,6 +1854,46 @@ class DashboardViewModel(
                                 "Sync failed safely — no tickets deleted. ${err.message.orEmpty()}".trim()
                             } else it.resellerFeedbackMessage,
                             resellerFeedbackIsError = if (showFeedback) true else it.resellerFeedbackIsError
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun loadResellerMonthlyReport(
+        resellerOverride: ResellerEntity? = null,
+        month: MonthYearKey = MonthYearKey.current()
+    ) {
+        val target = resellerOverride ?: _uiState.value.currentReseller ?: return
+        val monthKeyId = "${month.year}-${month.monthZeroBased + 1}"
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isLoadingResellerReport = true,
+                    resellerMonthlyReportError = null
+                )
+            }
+            val result = runCatching { repository.fetchResellerMonthlyReport(target, month) }
+            // Guard against stale response if reseller switched or logged out
+            if (activeResellerId.value != null && activeResellerId.value != target.id) return@launch
+            result.fold(
+                onSuccess = { report ->
+                    _uiState.update { state ->
+                        state.copy(
+                            isLoadingResellerReport = false,
+                            resellerMonthlyReportSummary = report.summary,
+                            resellerMonthlyReportMonthKey = if (report.summary != null) monthKeyId else state.resellerMonthlyReportMonthKey.takeIf { it != monthKeyId },
+                            resellerMonthlyReportPurgedCount = if (report.summary != null) report.purgedCodesCount else 0,
+                            resellerMonthlyReportError = report.errorMessage
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update { state ->
+                        state.copy(
+                            isLoadingResellerReport = false,
+                            resellerMonthlyReportError = err.message ?: "Unable to refresh monthly summary."
                         )
                     }
                 }

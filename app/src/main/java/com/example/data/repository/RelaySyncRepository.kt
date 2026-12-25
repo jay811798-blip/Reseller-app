@@ -12,6 +12,7 @@ import com.example.data.local.entity.ResellerEntity
 import com.example.data.local.entity.TicketPromoEntity
 import com.example.data.local.entity.VoucherOrderEntity
 import com.example.util.CommissionHelper
+import com.example.util.ResellerSessionStore
 import com.example.util.StorageHelper
 import java.io.File
 import java.net.URLEncoder
@@ -81,6 +82,13 @@ data class ServerGcashResult(
     val ok: Boolean,
     val settings: AdminSettingsEntity? = null,
     val httpCode: Int = 0,
+    val errorMessage: String? = null
+)
+
+data class ResellerMonthlyReportResult(
+    val reachedServer: Boolean = false,
+    val summary: MonthlySummaryStats? = null,
+    val purgedCodesCount: Int = 0,
     val errorMessage: String? = null
 )
 
@@ -217,7 +225,8 @@ class RelaySyncRepository(
                 }
                 val (orderCount, orderReached) = hydrateOrdersForReseller(
                     mobile = refreshed.mobileNumber,
-                    localReseller = refreshed
+                    localReseller = refreshed,
+                    strictResellerScope = true
                 )
                 if (orderReached) reached = true
 
@@ -1004,6 +1013,10 @@ class RelaySyncRepository(
                 val r = arr.optJSONObject(i) ?: continue
                 val mobile = r.optString("mobile").ifBlank { r.optString("mobileNumber") }.trim()
                 if (mobile.isEmpty()) continue
+                val remoteResellerId = r.optString("id").ifBlank { r.optString("_id") }.trim()
+                if (remoteResellerId.isNotEmpty()) {
+                    ResellerSessionStore.recordRemoteResellerId(mobile, remoteResellerId)
+                }
                 val mobileKey = normalizeMobileKey(mobile)
                 if (mobileKey.isNotEmpty()) serverMobileKeys.add(mobileKey)
 
@@ -1245,30 +1258,223 @@ class RelaySyncRepository(
         return total to anyReached
     }
 
+    suspend fun fetchResellerMonthlyReport(
+        reseller: ResellerEntity,
+        month: MonthYearKey
+    ): ResellerMonthlyReportResult = withContext(Dispatchers.IO) {
+        val cleanMobile = reseller.mobileNumber.filter { it.isDigit() }
+        val remoteResellerId = ResellerSessionStore.getRemoteResellerId(reseller.mobileNumber)
+            ?.takeIf { it.isNotBlank() }
+            ?: reseller.id.takeIf { it > 0L }?.toString()
+            .orEmpty()
+        val authToken = ResellerSessionStore.getAuthToken(reseller.mobileNumber)
+        val queryParts = buildList {
+            if (remoteResellerId.isNotBlank()) {
+                add("resellerId=${URLEncoder.encode(remoteResellerId, "UTF-8")}")
+            }
+            if (cleanMobile.isNotBlank()) {
+                add("mobile=${URLEncoder.encode(cleanMobile, "UTF-8")}")
+            }
+            add("year=${month.year}")
+            add("month=${month.monthZeroBased + 1}")
+        }.joinToString("&")
+
+        val reportResp = httpRequest(
+            method = "GET",
+            path = "/api/reports/reseller?$queryParts",
+            bearerToken = authToken
+        )
+
+        if (reportResp != null && reportResp.first in 200..299 && reportResp.second.isNotBlank()) {
+            val parsed = parseResellerMonthlyReportJson(
+                body = reportResp.second,
+                reseller = reseller,
+                allowedRemoteResellerId = remoteResellerId
+            )
+            if (parsed != null) {
+                // Also keep local ticket cache aligned for this reseller in the background
+                runCatching {
+                    hydrateOrdersForReseller(
+                        mobile = reseller.mobileNumber,
+                        localReseller = reseller,
+                        strictResellerScope = true
+                    )
+                }
+                return@withContext parsed
+            }
+        }
+
+        if (reportResp != null && (reportResp.first == 401 || reportResp.first == 403)) {
+            return@withContext ResellerMonthlyReportResult(
+                reachedServer = true,
+                errorMessage = "Session expired or unauthorized to load this reseller report. Please sign in again."
+            )
+        }
+
+        // Fallback to strictly-scoped GET /api/tickets when /api/reports/reseller is unavailable (e.g. 404)
+        val (_, ticketsReached) = hydrateOrdersForReseller(
+            mobile = reseller.mobileNumber,
+            localReseller = reseller,
+            strictResellerScope = true
+        )
+        ResellerMonthlyReportResult(
+            reachedServer = ticketsReached,
+            summary = null,
+            errorMessage = if (!ticketsReached) "Offline — showing saved monthly summary for your account." else null
+        )
+    }
+
+    private fun parseResellerMonthlyReportJson(
+        body: String,
+        reseller: ResellerEntity,
+        allowedRemoteResellerId: String
+    ): ResellerMonthlyReportResult? = runCatching {
+        val root = JSONObject(body)
+        if (!root.optBoolean("ok", true)) return@runCatching null
+        val reportObj = root.optJSONObject("report")
+            ?: root.optJSONObject("summary")
+            ?: root.optJSONObject("data")
+            ?: root
+
+        val expectedMobileKey = normalizeMobileKey(reseller.mobileNumber)
+        val respMobile = reportObj.optString("resellerMobileNumber")
+            .ifBlank { reportObj.optString("mobile") }
+            .ifBlank { root.optString("mobile") }
+            .trim()
+        if (respMobile.isNotEmpty() && expectedMobileKey.isNotEmpty() &&
+            normalizeMobileKey(respMobile) != expectedMobileKey
+        ) {
+            return@runCatching null
+        }
+
+        val respResellerId = reportObj.optString("resellerId")
+            .ifBlank { root.optString("resellerId") }
+            .trim()
+        if (respResellerId.isNotEmpty() && allowedRemoteResellerId.isNotEmpty() &&
+            !respResellerId.equals(allowedRemoteResellerId, ignoreCase = true) &&
+            respResellerId != reseller.id.toString()
+        ) {
+            return@runCatching null
+        }
+
+        val hasSummaryFields = reportObj.has("ticketsBought") ||
+            reportObj.has("grossSales") ||
+            reportObj.has("totalSales") ||
+            reportObj.has("approvedOrderCount") ||
+            reportObj.has("ordersCount")
+        if (!hasSummaryFields) return@runCatching null
+
+        val ticketsBought = reportObj.optInt("ticketsBought", reportObj.optInt("approvedTickets", 0))
+        val ticketsRedeemed = reportObj.optInt("ticketsRedeemed", reportObj.optInt("usedTickets", 0))
+        val ticketsRemaining = reportObj.optInt("ticketsRemaining", (ticketsBought - ticketsRedeemed).coerceAtLeast(0))
+        val grossSales = VoucherRepository.roundCurrency(
+            if (reportObj.has("grossSales")) reportObj.optDouble("grossSales", 0.0)
+            else reportObj.optDouble("totalSales", 0.0)
+        )
+        val commission = VoucherRepository.roundCurrency(
+            if (reportObj.has("resellerCommission")) reportObj.optDouble("resellerCommission", 0.0)
+            else reportObj.optDouble("commission", 0.0)
+        )
+        val approvedOrders = reportObj.optInt("approvedOrderCount", reportObj.optInt("ordersCount", 0))
+        val purgedCodes = reportObj.optInt("purgedCodesCount", 0)
+
+        val promoList = mutableListOf<PromoMonthlyBreakdown>()
+        val promoArr = reportObj.optJSONArray("promoBreakdown")
+            ?: reportObj.optJSONArray("promos")
+        if (promoArr != null) {
+            for (i in 0 until promoArr.length()) {
+                val p = promoArr.optJSONObject(i) ?: continue
+                promoList.add(
+                    PromoMonthlyBreakdown(
+                        promoTitle = p.optString("promoTitle").ifBlank { p.optString("title") }.ifBlank { "Ticket Promo" },
+                        unitPrice = p.optDouble("unitPrice", p.optDouble("price", 0.0)),
+                        batchCount = p.optInt("batchCount", 0),
+                        ticketsCount = p.optInt("ticketsCount", p.optInt("qty", 0)),
+                        redeemedCount = p.optInt("redeemedCount", p.optInt("used", 0)),
+                        grossSales = VoucherRepository.roundCurrency(p.optDouble("grossSales", p.optDouble("sales", 0.0))),
+                        resellerCommission = VoucherRepository.roundCurrency(p.optDouble("resellerCommission", p.optDouble("commission", 0.0))),
+                        netAdminShare = 0.0
+                    )
+                )
+            }
+        }
+
+        ResellerMonthlyReportResult(
+            reachedServer = true,
+            summary = MonthlySummaryStats(
+                ticketsBought = ticketsBought,
+                ticketsRedeemed = ticketsRedeemed,
+                ticketsRemaining = ticketsRemaining,
+                grossSales = grossSales,
+                resellerCommission = commission,
+                netAdminShare = 0.0,
+                approvedOrderCount = approvedOrders,
+                promoBreakdown = promoList
+            ),
+            purgedCodesCount = purgedCodes
+        )
+    }.getOrNull()
+
     private suspend fun hydrateOrdersForReseller(
         mobile: String,
-        localReseller: ResellerEntity
+        localReseller: ResellerEntity,
+        strictResellerScope: Boolean = false
     ): Pair<Int, Boolean> {
         val cleanMobile = mobile.filter { it.isDigit() }
         if (cleanMobile.isEmpty()) return 0 to false
-        val encoded = URLEncoder.encode(cleanMobile, "UTF-8")
-        val resp = httpRequest("GET", "/api/tickets?mobile=$encoded") ?: return 0 to false
+        val remoteResellerId = if (strictResellerScope) {
+            ResellerSessionStore.getRemoteResellerId(mobile)
+                ?.takeIf { it.isNotBlank() }
+                ?: localReseller.id.takeIf { it > 0L }?.toString()
+        } else null
+        val authToken = if (strictResellerScope) {
+            ResellerSessionStore.getAuthToken(mobile)
+        } else null
+        val encodedMobile = URLEncoder.encode(cleanMobile, "UTF-8")
+        val query = if (!remoteResellerId.isNullOrBlank()) {
+            "resellerId=${URLEncoder.encode(remoteResellerId, "UTF-8")}&mobile=$encodedMobile"
+        } else {
+            "mobile=$encodedMobile"
+        }
+        val resp = httpRequest("GET", "/api/tickets?$query", bearerToken = authToken) ?: return 0 to false
         if (resp.first !in 200..299 || resp.second.isBlank()) return 0 to false
-        return parseAndUpsertTicketsResponse(resp.second, fallbackReseller = localReseller)
+        return parseAndUpsertTicketsResponse(
+            body = resp.second,
+            fallbackReseller = localReseller,
+            restrictToReseller = if (strictResellerScope) localReseller else null,
+            allowedRemoteResellerId = remoteResellerId
+        )
     }
 
     private suspend fun parseAndUpsertTicketsResponse(
         body: String,
-        fallbackReseller: ResellerEntity?
+        fallbackReseller: ResellerEntity?,
+        restrictToReseller: ResellerEntity? = null,
+        allowedRemoteResellerId: String? = null
     ): Pair<Int, Boolean> {
         return runCatching {
             val root = JSONObject(body)
             if (!root.optBoolean("ok", true)) return@runCatching 0 to false
             val arr = root.optJSONArray("tickets") ?: return@runCatching 0 to true
             val existingOrders = voucherOrderDao.getAllOrders()
+            val expectedMobileKey = restrictToReseller?.let { normalizeMobileKey(it.mobileNumber) }.orEmpty()
             var count = 0
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
+                if (restrictToReseller != null) {
+                    val ticketMobile = obj.optString("resellerMobileNumber")
+                        .ifBlank { obj.optString("mobile") }
+                        .trim()
+                    val ticketMobileKey = normalizeMobileKey(ticketMobile)
+                    val ticketResellerId = obj.optString("resellerId").trim()
+                    val mobileMatches = ticketMobileKey.isNotEmpty() && ticketMobileKey == expectedMobileKey
+                    val idMatches = !allowedRemoteResellerId.isNullOrBlank() &&
+                        ticketResellerId.isNotEmpty() &&
+                        (ticketResellerId.equals(allowedRemoteResellerId, ignoreCase = true) ||
+                            ticketResellerId == restrictToReseller.id.toString())
+                    if (ticketMobileKey.isNotEmpty() && !mobileMatches) continue
+                    if (ticketResellerId.isNotEmpty() && !idMatches && !mobileMatches) continue
+                }
                 upsertOrderFromServer(obj, fallbackReseller, existingOrders)
                 count++
             }
@@ -1852,7 +2058,8 @@ class RelaySyncRepository(
         method: String,
         path: String,
         body: JSONObject? = null,
-        readTimeoutMs: Int = 10_000
+        readTimeoutMs: Int = 10_000,
+        bearerToken: String? = null
     ): Pair<Int, String>? {
         return try {
             val isGet = method.equals("GET", ignoreCase = true)
@@ -1874,6 +2081,9 @@ class RelaySyncRepository(
             }
             if (apiKey.isNotBlank()) {
                 reqBuilder.header("x-api-key", apiKey)
+            }
+            if (!bearerToken.isNullOrBlank()) {
+                reqBuilder.header("Authorization", "Bearer ${bearerToken.trim()}")
             }
             val upperMethod = method.uppercase(Locale.US)
             when (upperMethod) {

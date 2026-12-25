@@ -10,6 +10,7 @@ import com.example.data.local.entity.AdminEntity
 import com.example.data.local.entity.ResellerEntity
 import com.example.security.PasswordHasher
 import com.example.util.CommissionHelper
+import com.example.util.ResellerSessionStore
 import java.security.MessageDigest
 import java.security.SecureRandom
 import kotlinx.coroutines.Dispatchers
@@ -496,6 +497,24 @@ suspend fun updateAdminCredentials(
                 .ifBlank { "Failed to sync reseller account online." }
             return@withContext AuthResult.Error(serverMsg)
         }
+        val regResellerObj = json.optJSONObject("reseller")
+        val regRemoteId = regResellerObj?.optString("id")
+            ?.ifBlank { regResellerObj.optString("_id") }
+            .orEmpty()
+            .ifBlank { json.optString("resellerId") }
+            .ifBlank { json.optString("id") }
+        val regToken = json.optString("token")
+            .ifBlank { json.optString("authToken") }
+            .ifBlank { json.optString("accessToken") }
+            .ifBlank { regResellerObj?.optString("token").orEmpty() }
+            .ifBlank { regResellerObj?.optString("authToken").orEmpty() }
+        if (regRemoteId.isNotBlank() || regToken.isNotBlank()) {
+            ResellerSessionStore.saveSession(
+                mobile = normalizedNumber,
+                remoteResellerId = regRemoteId,
+                authToken = regToken
+            )
+        }
     } catch (e: Exception) {
         return@withContext AuthResult.Error("Relay sync error ($baseUrl): ${e.javaClass.simpleName}: ${e.message}")
     }
@@ -747,6 +766,22 @@ suspend fun loginReseller(
             val newId = resellerDao.insertReseller(created)
             created.copy(id = newId)
         }
+
+        val remoteResellerId = resellerJson?.optString("id")
+            ?.ifBlank { resellerJson.optString("_id") }
+            .orEmpty()
+            .ifBlank { json.optString("resellerId") }
+            .ifBlank { json.optString("id") }
+        val authToken = json.optString("token")
+            .ifBlank { json.optString("authToken") }
+            .ifBlank { json.optString("accessToken") }
+            .ifBlank { resellerJson?.optString("token").orEmpty() }
+            .ifBlank { resellerJson?.optString("authToken").orEmpty() }
+        ResellerSessionStore.saveSession(
+            mobile = normalizedNumber,
+            remoteResellerId = remoteResellerId,
+            authToken = authToken
+        )
 
         AuthResult.Success(savedReseller)
     } catch (e: Exception) {

@@ -114,15 +114,11 @@ import com.example.data.repository.MonthYearKey
 import com.example.data.repository.PromoDraft
 import com.example.data.repository.RelaySyncRepository
 import com.example.data.repository.VoucherRepository
-import com.example.ui.components.AdminMonthlyReportsContent
 import com.example.ui.components.BannerType
 import com.example.ui.components.MobileNumberField
 import com.example.ui.components.PasswordField
 import com.example.ui.components.PromoEditorDialog
 import com.example.ui.components.StatusBanner
-import com.example.ui.components.VoucherCodeEmptyStateCard
-import com.example.ui.components.VoucherCodeLifecycleCard
-import com.example.ui.components.VoucherLifecycleSyncHeader
 import com.example.ui.theme.ApprovedGreenContainer
 import com.example.ui.theme.ApprovedGreenContent
 import com.example.ui.theme.ErrorContainerDark
@@ -142,13 +138,6 @@ private enum class AdminTab(val label: String) {
     SETUP("Setup"),
     RESELLERS("Resellers"),
     ACCOUNT("Account")
-}
-
-private enum class AdminOrdersSubTab {
-    PENDING,
-    UNSOLD,
-    SOLD_USED,
-    REPORTS
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -218,7 +207,6 @@ fun AdminDashboardScreen(
     modifier: Modifier = Modifier
 ) {
     var selectedTab by rememberSaveable { mutableStateOf(AdminTab.OVERVIEW) }
-    var selectedOrdersSubTab by rememberSaveable { mutableStateOf(AdminOrdersSubTab.PENDING) }
     var showChangeCredentialsDialog by rememberSaveable { mutableStateOf(false) }
     var showAddBarangayDialog by rememberSaveable { mutableStateOf(false) }
     var orderToReject by remember { mutableStateOf<VoucherOrderEntity?>(null) }
@@ -380,12 +368,6 @@ fun AdminDashboardScreen(
                         feedbackMessage = adminFeedbackMessage,
                         feedbackIsError = adminFeedbackIsError,
                         onOpenOrdersTab = {
-                            selectedOrdersSubTab = AdminOrdersSubTab.PENDING
-                            selectedTab = AdminTab.ORDERS
-                            onClearAdminFeedback()
-                        },
-                        onOpenReportsTab = {
-                            selectedOrdersSubTab = AdminOrdersSubTab.REPORTS
                             selectedTab = AdminTab.ORDERS
                             onClearAdminFeedback()
                         },
@@ -399,9 +381,6 @@ fun AdminDashboardScreen(
                 AdminTab.ORDERS -> {
                     AdminOrdersTab(
                         orders = allOrders,
-                        voucherCodes = allVoucherCodes,
-                        activeSubTab = selectedOrdersSubTab,
-                        onSelectSubTab = { selectedOrdersSubTab = it },
                         isSyncingTicketUsage = isSyncingTicketUsage,
                         onSyncTicketUsage = onSyncTicketUsage,
                         isBusy = isLoading,
@@ -563,7 +542,6 @@ private fun AdminMainOverviewTab(
     feedbackMessage: String?,
     feedbackIsError: Boolean,
     onOpenOrdersTab: () -> Unit,
-    onOpenReportsTab: () -> Unit = {},
     onOpenBarangayPage: (Long) -> Unit,
     onAddBarangayClick: () -> Unit
 ) {
@@ -647,7 +625,6 @@ private fun AdminMainOverviewTab(
                         subtitle = currentMonth.label(),
                         icon = Icons.Rounded.ConfirmationNumber,
                         accentColor = MaterialTheme.colorScheme.primary,
-                        onClick = onOpenReportsTab,
                         modifier = Modifier
                             .weight(1f)
                             .testTag("summary_monthly_tickets")
@@ -658,7 +635,6 @@ private fun AdminMainOverviewTab(
                         subtitle = "Comm: ₱${"%,.0f".format(Locale.US, monthlyStats.resellerCommission)}",
                         icon = Icons.Rounded.Payments,
                         accentColor = MaterialTheme.colorScheme.tertiary,
-                        onClick = onOpenReportsTab,
                         modifier = Modifier
                             .weight(1f)
                             .testTag("summary_monthly_sales")
@@ -947,9 +923,6 @@ private fun BarangayListCard(
 @Composable
 private fun AdminOrdersTab(
     orders: List<VoucherOrderEntity>,
-    voucherCodes: List<VoucherCodeEntity> = emptyList(),
-    activeSubTab: AdminOrdersSubTab = AdminOrdersSubTab.PENDING,
-    onSelectSubTab: (AdminOrdersSubTab) -> Unit = {},
     isSyncingTicketUsage: Boolean = false,
     onSyncTicketUsage: () -> Unit = {},
     isBusy: Boolean,
@@ -961,38 +934,6 @@ private fun AdminOrdersTab(
 ) {
     val pendingOrders = remember(orders) {
         orders.filter { it.isPendingOrProcessing() }
-    }
-    val unsoldCodes = remember(voucherCodes) {
-        voucherCodes.filter { it.status == VoucherCodeEntity.STATUS_UNSOLD }
-    }
-    val soldUsedCodes = remember(voucherCodes) {
-        voucherCodes.filter { it.status == VoucherCodeEntity.STATUS_SOLD_USED }
-    }
-    var codeSearchQuery by rememberSaveable { mutableStateOf("") }
-    val currentMonth = remember { MonthYearKey.current() }
-    var reportYear by rememberSaveable { mutableIntStateOf(currentMonth.year) }
-    var reportMonth by rememberSaveable { mutableIntStateOf(currentMonth.monthZeroBased) }
-    val activeReportMonth = remember(reportYear, reportMonth) {
-        MonthYearKey(reportYear, reportMonth)
-    }
-
-    val filteredUnsold = remember(unsoldCodes, codeSearchQuery) {
-        val q = codeSearchQuery.trim().lowercase(Locale.US)
-        if (q.isEmpty()) unsoldCodes else unsoldCodes.filter {
-            it.code.lowercase(Locale.US).contains(q) ||
-                it.promoTitle.lowercase(Locale.US).contains(q) ||
-                it.originBarangay.lowercase(Locale.US).contains(q) ||
-                it.resellerMobileNumber.lowercase(Locale.US).contains(q)
-        }
-    }
-    val filteredSold = remember(soldUsedCodes, codeSearchQuery) {
-        val q = codeSearchQuery.trim().lowercase(Locale.US)
-        if (q.isEmpty()) soldUsedCodes else soldUsedCodes.filter {
-            it.code.lowercase(Locale.US).contains(q) ||
-                it.promoTitle.lowercase(Locale.US).contains(q) ||
-                it.originBarangay.lowercase(Locale.US).contains(q) ||
-                it.resellerMobileNumber.lowercase(Locale.US).contains(q)
-        }
     }
     val dateFormatter = remember { SimpleDateFormat("MMM d, yyyy • hh:mm a", Locale.getDefault()) }
 
@@ -1015,135 +956,48 @@ private fun AdminOrdersTab(
 
         item {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                FilterChip(
-                    selected = activeSubTab == AdminOrdersSubTab.PENDING,
-                    onClick = { onSelectSubTab(AdminOrdersSubTab.PENDING) },
-                    label = { Text("Pending (${pendingOrders.size})") },
-                    modifier = Modifier.testTag("admin_subtab_pending")
-                )
-                FilterChip(
-                    selected = activeSubTab == AdminOrdersSubTab.UNSOLD,
-                    onClick = { onSelectSubTab(AdminOrdersSubTab.UNSOLD) },
-                    label = { Text("Unsold (Unused) (${unsoldCodes.size})") },
-                    modifier = Modifier.testTag("admin_subtab_unsold")
-                )
-                FilterChip(
-                    selected = activeSubTab == AdminOrdersSubTab.SOLD_USED,
-                    onClick = { onSelectSubTab(AdminOrdersSubTab.SOLD_USED) },
-                    label = { Text("Sold / Used (${soldUsedCodes.size})") },
-                    modifier = Modifier.testTag("admin_subtab_sold")
-                )
-                FilterChip(
-                    selected = activeSubTab == AdminOrdersSubTab.REPORTS,
-                    onClick = { onSelectSubTab(AdminOrdersSubTab.REPORTS) },
-                    label = { Text("Reports") },
-                    modifier = Modifier.testTag("admin_subtab_reports")
-                )
-            }
-        }
-
-        when (activeSubTab) {
-            AdminOrdersSubTab.UNSOLD -> {
-                item {
-                    VoucherLifecycleSyncHeader(
-                        isSoldTab = false,
-                        count = filteredUnsold.size,
-                        searchQuery = codeSearchQuery,
-                        onSearchQueryChange = { codeSearchQuery = it },
-                        isSyncingUsage = isSyncingTicketUsage,
-                        onSyncUsageClick = onSyncTicketUsage,
-                        testTagPrefix = "admin_unsold"
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = "Pending Requests (${pendingOrders.size})",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Approve or reject reseller requests and keep ticket usage synced.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                if (filteredUnsold.isEmpty()) {
-                    item {
-                        VoucherCodeEmptyStateCard(
-                            isSoldTab = false,
-                            hasSearchQuery = codeSearchQuery.isNotBlank()
+                Spacer(modifier = Modifier.width(8.dp))
+                FilledTonalButton(
+                    onClick = onSyncTicketUsage,
+                    enabled = !isSyncingTicketUsage,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("admin_orders_sync_mikrotik_button")
+                ) {
+                    if (isSyncingTicketUsage) {
+                        CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
                         )
                     }
-                } else {
-                    items(filteredUnsold, key = { "admin_unsold_${it.id}" }) { codeItem ->
-                        VoucherCodeLifecycleCard(
-                            item = codeItem,
-                            showResellerMobile = true,
-                            onCopyCode = {},
-                            modifier = Modifier.testTag("admin_unsold_code_${codeItem.code}")
-                        )
-                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(if (isSyncingTicketUsage) "Syncing…" else "Sync MikroTik")
                 }
-                return@LazyColumn
-            }
-            AdminOrdersSubTab.SOLD_USED -> {
-                item {
-                    VoucherLifecycleSyncHeader(
-                        isSoldTab = true,
-                        count = filteredSold.size,
-                        searchQuery = codeSearchQuery,
-                        onSearchQueryChange = { codeSearchQuery = it },
-                        isSyncingUsage = isSyncingTicketUsage,
-                        onSyncUsageClick = onSyncTicketUsage,
-                        testTagPrefix = "admin_sold"
-                    )
-                }
-                if (filteredSold.isEmpty()) {
-                    item {
-                        VoucherCodeEmptyStateCard(
-                            isSoldTab = true,
-                            hasSearchQuery = codeSearchQuery.isNotBlank()
-                        )
-                    }
-                } else {
-                    items(filteredSold, key = { "admin_sold_${it.id}" }) { codeItem ->
-                        VoucherCodeLifecycleCard(
-                            item = codeItem,
-                            showResellerMobile = true,
-                            onCopyCode = {},
-                            modifier = Modifier.testTag("admin_sold_code_${codeItem.code}")
-                        )
-                    }
-                }
-                return@LazyColumn
-            }
-            AdminOrdersSubTab.REPORTS -> {
-                item {
-                    AdminMonthlyReportsContent(
-                        orders = orders,
-                        activeMonthKey = activeReportMonth,
-                        onPreviousMonth = {
-                            val prev = activeReportMonth.previous()
-                            reportYear = prev.year
-                            reportMonth = prev.monthZeroBased
-                        },
-                        onNextMonth = {
-                            val next = activeReportMonth.next()
-                            reportYear = next.year
-                            reportMonth = next.monthZeroBased
-                        }
-                    )
-                }
-                return@LazyColumn
-            }
-            AdminOrdersSubTab.PENDING -> Unit
-        }
-
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = "Pending Requests (${pendingOrders.size})",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = "Approved requests move automatically to Unsold (Unused) & monthly Reports.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
             }
         }
 

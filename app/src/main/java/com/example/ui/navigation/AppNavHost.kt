@@ -439,6 +439,7 @@ fun HotspotVoucherNavHost(
             var skipInitialResume by remember(loggedInReseller?.id) { mutableStateOf(true) }
 
             LaunchedEffect(loggedInReseller?.id) {
+                com.example.util.ResellerSessionStore.attachContext(context)
                 dashboardViewModel.setActiveReseller(loggedInReseller?.id, context)
                 dashboardViewModel.loadSavedPrinterPrefs(context)
                 if (loggedInReseller != null) {
@@ -483,6 +484,17 @@ fun HotspotVoucherNavHost(
                 onSyncTicketUsage = {
                     val targetId = (dashboardState.currentReseller ?: loggedInReseller)?.id
                     dashboardViewModel.syncTicketUsageForReseller(resellerId = targetId, showFeedback = true)
+                },
+                isLoadingMonthlyReport = dashboardState.isLoadingResellerReport,
+                monthlyReportSummary = dashboardState.resellerMonthlyReportSummary,
+                monthlyReportMonthKey = dashboardState.resellerMonthlyReportMonthKey,
+                monthlyReportPurgedCount = dashboardState.resellerMonthlyReportPurgedCount,
+                monthlyReportError = dashboardState.resellerMonthlyReportError,
+                onLoadMonthlyReport = { month ->
+                    dashboardViewModel.loadResellerMonthlyReport(
+                        resellerOverride = dashboardState.currentReseller ?: loggedInReseller,
+                        month = month
+                    )
                 },
                 pendingReceiptImagePath = dashboardState.pendingReceiptImagePath,
                 orderDraft = dashboardState.orderDraft,

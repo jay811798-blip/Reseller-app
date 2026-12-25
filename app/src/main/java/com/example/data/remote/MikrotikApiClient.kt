@@ -49,7 +49,8 @@ data class RelayResellerProfile(
     val barangay: String,
     val active: Boolean,
     val commission: Double = 0.0,
-    val commissionPercent: Double = 0.0
+    val commissionPercent: Double = 0.0,
+    val authToken: String = ""
 )
 
 
@@ -543,6 +544,11 @@ if (parseError != null || json == null) {
                     ?: CommissionHelper.parseCommission(r)
                     ?: CommissionHelper.parseCommission(json)
                     ?: 0.0
+                val parsedToken = json.optString("token")
+                    .ifBlank { json.optString("authToken") }
+                    .ifBlank { json.optString("accessToken") }
+                    .ifBlank { r.optString("token") }
+                    .ifBlank { r.optString("authToken") }
                 MikrotikResult.Success(
                     RelayResellerProfile(
                         id = r.optString("id"),
@@ -551,7 +557,8 @@ if (parseError != null || json == null) {
                         barangay = r.optString("barangay", "masaga"),
                         active = r.optBoolean("active", true),
                         commission = parsedCommission,
-                        commissionPercent = parsedCommission
+                        commissionPercent = parsedCommission,
+                        authToken = parsedToken
                     )
                 )
             }
@@ -599,6 +606,11 @@ if (parseError != null || json == null) {
                 val r = json.optJSONObject("reseller")
                     ?: return@withContext MikrotikResult.Error("Missing reseller profile.")
                 val parsedCommission = CommissionHelper.parseCommission(r) ?: 0.0
+                val parsedToken = json.optString("token")
+                    .ifBlank { json.optString("authToken") }
+                    .ifBlank { json.optString("accessToken") }
+                    .ifBlank { r.optString("token") }
+                    .ifBlank { r.optString("authToken") }
                 MikrotikResult.Success(
                     RelayResellerProfile(
                         id = r.optString("id"),
@@ -607,7 +619,8 @@ if (parseError != null || json == null) {
                         barangay = r.optString("barangay", barangay.trim().ifBlank { "masaga" }),
                         active = r.optBoolean("active", true),
                         commission = parsedCommission,
-                        commissionPercent = parsedCommission
+                        commissionPercent = parsedCommission,
+                        authToken = parsedToken
                     )
                 )
             }

@@ -8,6 +8,7 @@ import com.example.data.local.entity.AdminEntity
 import com.example.data.local.entity.ResellerEntity
 import com.example.data.repository.AuthRepository
 import com.example.data.repository.AuthResult
+import com.example.util.ResellerSessionStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -513,6 +514,7 @@ class AuthViewModel(
     }
 
     fun logout() {
+        ResellerSessionStore.clearSession()
         _uiState.update {
             it.copy(
                 loggedInAdmin = null,

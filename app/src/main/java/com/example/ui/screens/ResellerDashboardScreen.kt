@@ -81,6 +81,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -117,11 +118,14 @@ import com.example.data.local.entity.TicketPromoEntity
 import com.example.data.local.entity.VoucherCodeEntity
 import com.example.data.local.entity.VoucherOrderEntity
 import com.example.data.repository.CartItemRequest
+import com.example.data.repository.MonthYearKey
+import com.example.data.repository.MonthlySummaryStats
 import com.example.data.repository.RelaySyncRepository
 import com.example.data.repository.VoucherRepository
 import com.example.ui.components.BannerType
 import com.example.ui.components.BluetoothThermalPrinterDialog
 import com.example.ui.components.PrintableSheetExportDialog
+import com.example.ui.components.ResellerMonthlySummarySection
 import com.example.ui.components.StatusBanner
 import com.example.ui.components.VoucherCodeEmptyStateCard
 import com.example.ui.components.VoucherCodeLifecycleCard
@@ -153,7 +157,8 @@ private enum class ResellerTab(val label: String) {
 private enum class ResellerTicketsSubTab {
     ORDERS,
     UNSOLD,
-    SOLD_USED
+    SOLD_USED,
+    MONTHLY_SUMMARY
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -166,6 +171,12 @@ fun ResellerDashboardScreen(
     voucherCodes: List<VoucherCodeEntity> = emptyList(),
     isSyncingTicketUsage: Boolean = false,
     onSyncTicketUsage: () -> Unit = {},
+    isLoadingMonthlyReport: Boolean = false,
+    monthlyReportSummary: MonthlySummaryStats? = null,
+    monthlyReportMonthKey: String? = null,
+    monthlyReportPurgedCount: Int = 0,
+    monthlyReportError: String? = null,
+    onLoadMonthlyReport: (MonthYearKey) -> Unit = {},
     pendingReceiptImagePath: String?,
     selectedPrinterName: String?,
     selectedPrinterAddress: String?,
@@ -395,6 +406,12 @@ fun ResellerDashboardScreen(
                         voucherCodes = voucherCodes,
                         isSyncingTicketUsage = isSyncingTicketUsage,
                         onSyncTicketUsage = onSyncTicketUsage,
+                        isLoadingMonthlyReport = isLoadingMonthlyReport,
+                        monthlyReportSummary = monthlyReportSummary,
+                        monthlyReportMonthKey = monthlyReportMonthKey,
+                        monthlyReportPurgedCount = monthlyReportPurgedCount,
+                        monthlyReportError = monthlyReportError,
+                        onLoadMonthlyReport = onLoadMonthlyReport,
                         selectedPrinterName = selectedPrinterName,
                         selectedPrinterAddress = selectedPrinterAddress,
                         thermalPaperWidth = thermalPaperWidth,
@@ -1529,6 +1546,12 @@ private fun MyTicketsTab(
     voucherCodes: List<VoucherCodeEntity> = emptyList(),
     isSyncingTicketUsage: Boolean = false,
     onSyncTicketUsage: () -> Unit = {},
+    isLoadingMonthlyReport: Boolean = false,
+    monthlyReportSummary: MonthlySummaryStats? = null,
+    monthlyReportMonthKey: String? = null,
+    monthlyReportPurgedCount: Int = 0,
+    monthlyReportError: String? = null,
+    onLoadMonthlyReport: (MonthYearKey) -> Unit = {},
     selectedPrinterName: String?,
     selectedPrinterAddress: String?,
     thermalPaperWidth: ThermalPaperWidth,
@@ -1550,6 +1573,18 @@ private fun MyTicketsTab(
     var thermalPrintOrder by remember { mutableStateOf<VoucherOrderEntity?>(null) }
     var activeSubTab by rememberSaveable { mutableStateOf(ResellerTicketsSubTab.ORDERS) }
     var codeSearchQuery by rememberSaveable { mutableStateOf("") }
+    val currentMonth = remember { MonthYearKey.current() }
+    var reportYear by rememberSaveable { mutableIntStateOf(currentMonth.year) }
+    var reportMonth by rememberSaveable { mutableIntStateOf(currentMonth.monthZeroBased) }
+    val activeReportMonth = remember(reportYear, reportMonth) {
+        MonthYearKey(reportYear, reportMonth)
+    }
+
+    LaunchedEffect(activeSubTab, reportYear, reportMonth) {
+        if (activeSubTab == ResellerTicketsSubTab.MONTHLY_SUMMARY) {
+            onLoadMonthlyReport(activeReportMonth)
+        }
+    }
 
     val unsoldCodes = remember(voucherCodes) {
         voucherCodes.filter { it.status == VoucherCodeEntity.STATUS_UNSOLD }
@@ -1647,7 +1682,41 @@ private fun MyTicketsTab(
                     label = { Text("Sold / Used (${soldUsedCodes.size})") },
                     modifier = Modifier.testTag("reseller_subtab_sold")
                 )
+                FilterChip(
+                    selected = activeSubTab == ResellerTicketsSubTab.MONTHLY_SUMMARY,
+                    onClick = { activeSubTab = ResellerTicketsSubTab.MONTHLY_SUMMARY },
+                    label = { Text("Monthly Summary") },
+                    modifier = Modifier.testTag("reseller_subtab_monthly_summary")
+                )
             }
+        }
+
+        if (activeSubTab == ResellerTicketsSubTab.MONTHLY_SUMMARY) {
+            item {
+                ResellerMonthlySummarySection(
+                    orders = orders,
+                    activeMonthKey = activeReportMonth,
+                    serverSummary = monthlyReportSummary,
+                    serverSummaryMonthKey = monthlyReportMonthKey,
+                    serverPurgedCount = monthlyReportPurgedCount,
+                    isLoadingReport = isLoadingMonthlyReport,
+                    reportError = monthlyReportError,
+                    onPreviousMonth = {
+                        val prev = activeReportMonth.previous()
+                        reportYear = prev.year
+                        reportMonth = prev.monthZeroBased
+                    },
+                    onNextMonth = {
+                        val next = activeReportMonth.next()
+                        reportYear = next.year
+                        reportMonth = next.monthZeroBased
+                    },
+                    onRefreshReport = {
+                        onLoadMonthlyReport(activeReportMonth)
+                    }
+                )
+            }
+            return@LazyColumn
         }
 
         if (activeSubTab == ResellerTicketsSubTab.UNSOLD) {
