@@ -459,7 +459,7 @@ fun AdminResellerDetailScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "${monthlySummary.approvedOrderCount} approved ${if (monthlySummary.approvedOrderCount == 1) "batch" else "batches"}",
+                                        text = "${monthlySummary.approvedOrderCount} approved ${if (monthlySummary.approvedOrderCount == 1) "batch" else "batches"} • totals kept permanently",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,

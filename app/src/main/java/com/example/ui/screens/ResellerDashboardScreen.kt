@@ -6,6 +6,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -60,6 +61,7 @@ import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -112,6 +114,7 @@ import com.example.R
 import com.example.data.local.entity.AdminSettingsEntity
 import com.example.data.local.entity.ResellerEntity
 import com.example.data.local.entity.TicketPromoEntity
+import com.example.data.local.entity.VoucherCodeEntity
 import com.example.data.local.entity.VoucherOrderEntity
 import com.example.data.repository.CartItemRequest
 import com.example.data.repository.RelaySyncRepository
@@ -120,6 +123,9 @@ import com.example.ui.components.BannerType
 import com.example.ui.components.BluetoothThermalPrinterDialog
 import com.example.ui.components.PrintableSheetExportDialog
 import com.example.ui.components.StatusBanner
+import com.example.ui.components.VoucherCodeEmptyStateCard
+import com.example.ui.components.VoucherCodeLifecycleCard
+import com.example.ui.components.VoucherLifecycleSyncHeader
 import com.example.ui.components.VoucherStubCard
 import com.example.ui.theme.ApprovedGreenContainer
 import com.example.ui.theme.ApprovedGreenContent
@@ -144,6 +150,12 @@ private enum class ResellerTab(val label: String) {
     ACCOUNT("Account")
 }
 
+private enum class ResellerTicketsSubTab {
+    ORDERS,
+    UNSOLD,
+    SOLD_USED
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ResellerDashboardScreen(
@@ -151,6 +163,9 @@ fun ResellerDashboardScreen(
     adminSettings: AdminSettingsEntity,
     activePromos: List<TicketPromoEntity>,
     orders: List<VoucherOrderEntity>,
+    voucherCodes: List<VoucherCodeEntity> = emptyList(),
+    isSyncingTicketUsage: Boolean = false,
+    onSyncTicketUsage: () -> Unit = {},
     pendingReceiptImagePath: String?,
     selectedPrinterName: String?,
     selectedPrinterAddress: String?,
@@ -377,6 +392,9 @@ fun ResellerDashboardScreen(
                 ResellerTab.MY_TICKETS -> {
                     MyTicketsTab(
                         orders = orders,
+                        voucherCodes = voucherCodes,
+                        isSyncingTicketUsage = isSyncingTicketUsage,
+                        onSyncTicketUsage = onSyncTicketUsage,
                         selectedPrinterName = selectedPrinterName,
                         selectedPrinterAddress = selectedPrinterAddress,
                         thermalPaperWidth = thermalPaperWidth,
@@ -1508,6 +1526,9 @@ private fun OrderTicketsTab(
 @Composable
 private fun MyTicketsTab(
     orders: List<VoucherOrderEntity>,
+    voucherCodes: List<VoucherCodeEntity> = emptyList(),
+    isSyncingTicketUsage: Boolean = false,
+    onSyncTicketUsage: () -> Unit = {},
     selectedPrinterName: String?,
     selectedPrinterAddress: String?,
     thermalPaperWidth: ThermalPaperWidth,
@@ -1527,6 +1548,31 @@ private fun MyTicketsTab(
     val dateFormatter = remember { SimpleDateFormat("MMM d, yyyy • hh:mm a", Locale.getDefault()) }
     var sheetExportOrder by remember { mutableStateOf<VoucherOrderEntity?>(null) }
     var thermalPrintOrder by remember { mutableStateOf<VoucherOrderEntity?>(null) }
+    var activeSubTab by rememberSaveable { mutableStateOf(ResellerTicketsSubTab.ORDERS) }
+    var codeSearchQuery by rememberSaveable { mutableStateOf("") }
+
+    val unsoldCodes = remember(voucherCodes) {
+        voucherCodes.filter { it.status == VoucherCodeEntity.STATUS_UNSOLD }
+    }
+    val soldUsedCodes = remember(voucherCodes) {
+        voucherCodes.filter { it.status == VoucherCodeEntity.STATUS_SOLD_USED }
+    }
+    val filteredUnsold = remember(unsoldCodes, codeSearchQuery) {
+        val q = codeSearchQuery.trim().lowercase(Locale.US)
+        if (q.isEmpty()) unsoldCodes else unsoldCodes.filter {
+            it.code.lowercase(Locale.US).contains(q) ||
+                it.promoTitle.lowercase(Locale.US).contains(q) ||
+                it.originBarangay.lowercase(Locale.US).contains(q)
+        }
+    }
+    val filteredSold = remember(soldUsedCodes, codeSearchQuery) {
+        val q = codeSearchQuery.trim().lowercase(Locale.US)
+        if (q.isEmpty()) soldUsedCodes else soldUsedCodes.filter {
+            it.code.lowercase(Locale.US).contains(q) ||
+                it.promoTitle.lowercase(Locale.US).contains(q) ||
+                it.originBarangay.lowercase(Locale.US).contains(q)
+        }
+    }
 
     sheetExportOrder?.let { targetOrder ->
         PrintableSheetExportDialog(
@@ -1574,6 +1620,102 @@ private fun MyTicketsTab(
                 type = if (feedbackIsError) BannerType.ERROR else BannerType.SUCCESS,
                 testTag = "my_tickets_feedback_banner"
             )
+        }
+
+        item {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+            ) {
+                FilterChip(
+                    selected = activeSubTab == ResellerTicketsSubTab.ORDERS,
+                    onClick = { activeSubTab = ResellerTicketsSubTab.ORDERS },
+                    label = { Text("Orders (${orders.size})") },
+                    modifier = Modifier.testTag("reseller_subtab_orders")
+                )
+                FilterChip(
+                    selected = activeSubTab == ResellerTicketsSubTab.UNSOLD,
+                    onClick = { activeSubTab = ResellerTicketsSubTab.UNSOLD },
+                    label = { Text("Unsold (Unused) (${unsoldCodes.size})") },
+                    modifier = Modifier.testTag("reseller_subtab_unsold")
+                )
+                FilterChip(
+                    selected = activeSubTab == ResellerTicketsSubTab.SOLD_USED,
+                    onClick = { activeSubTab = ResellerTicketsSubTab.SOLD_USED },
+                    label = { Text("Sold / Used (${soldUsedCodes.size})") },
+                    modifier = Modifier.testTag("reseller_subtab_sold")
+                )
+            }
+        }
+
+        if (activeSubTab == ResellerTicketsSubTab.UNSOLD) {
+            item {
+                VoucherLifecycleSyncHeader(
+                    isSoldTab = false,
+                    count = filteredUnsold.size,
+                    searchQuery = codeSearchQuery,
+                    onSearchQueryChange = { codeSearchQuery = it },
+                    isSyncingUsage = isSyncingTicketUsage,
+                    onSyncUsageClick = onSyncTicketUsage,
+                    testTagPrefix = "reseller_unsold"
+                )
+            }
+            if (filteredUnsold.isEmpty()) {
+                item {
+                    VoucherCodeEmptyStateCard(
+                        isSoldTab = false,
+                        hasSearchQuery = codeSearchQuery.isNotBlank()
+                    )
+                }
+            } else {
+                items(items = filteredUnsold, key = { "reseller_unsold_${it.id}" }) { codeItem ->
+                    VoucherCodeLifecycleCard(
+                        item = codeItem,
+                        showResellerMobile = false,
+                        onCopyCode = { copied ->
+                            clipboardManager.setText(AnnotatedString(copied))
+                        },
+                        modifier = Modifier.testTag("reseller_unsold_code_${codeItem.code}")
+                    )
+                }
+            }
+            return@LazyColumn
+        }
+
+        if (activeSubTab == ResellerTicketsSubTab.SOLD_USED) {
+            item {
+                VoucherLifecycleSyncHeader(
+                    isSoldTab = true,
+                    count = filteredSold.size,
+                    searchQuery = codeSearchQuery,
+                    onSearchQueryChange = { codeSearchQuery = it },
+                    isSyncingUsage = isSyncingTicketUsage,
+                    onSyncUsageClick = onSyncTicketUsage,
+                    testTagPrefix = "reseller_sold"
+                )
+            }
+            if (filteredSold.isEmpty()) {
+                item {
+                    VoucherCodeEmptyStateCard(
+                        isSoldTab = true,
+                        hasSearchQuery = codeSearchQuery.isNotBlank()
+                    )
+                }
+            } else {
+                items(items = filteredSold, key = { "reseller_sold_${it.id}" }) { codeItem ->
+                    VoucherCodeLifecycleCard(
+                        item = codeItem,
+                        showResellerMobile = false,
+                        onCopyCode = { copied ->
+                            clipboardManager.setText(AnnotatedString(copied))
+                        },
+                        modifier = Modifier.testTag("reseller_sold_code_${codeItem.code}")
+                    )
+                }
+            }
+            return@LazyColumn
         }
 
         if (orders.isEmpty()) {

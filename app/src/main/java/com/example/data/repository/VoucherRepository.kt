@@ -8,6 +8,7 @@ import com.example.data.local.entity.BarangayEntity
 import com.example.data.local.entity.OrderLineItem
 import com.example.data.local.entity.ResellerEntity
 import com.example.data.local.entity.TicketPromoEntity
+import com.example.data.local.entity.VoucherCodeEntity
 import com.example.data.local.entity.VoucherOrderEntity
 import com.example.data.remote.MikrotikClient
 import com.example.data.remote.MikrotikResult
@@ -103,6 +104,15 @@ data class MonthlySummaryStats(
     val promoBreakdown: List<PromoMonthlyBreakdown> = emptyList()
 )
 
+data class TicketSyncSummary(
+    val barangaysChecked: Int = 0,
+    val barangaysOnline: Int = 0,
+    val barangaysFailed: Int = 0,
+    val movedToSoldCount: Int = 0,
+    val newlyPurgedCount: Int = 0,
+    val errorMessage: String? = null
+)
+
 data class PromoDraft(
     val title: String,
     val price: Double,
@@ -142,14 +152,21 @@ class VoucherRepository(
     private val ticketPromoDao = database.ticketPromoDao()
     private val resellerDao = database.resellerDao()
     private val voucherOrderDao = database.voucherOrderDao()
+    private val voucherCodeDao = database.voucherCodeDao()
     private val barangayDao = database.barangayDao()
     private val activationCodeDao = database.activationCodeDao()
     private val relaySync = RelaySyncRepository(database, relayBaseUrlOverride)
     private val seedMutex = Mutex()
+    private val usageSyncMutex = Mutex()
     private val secureRandom = SecureRandom()
     private val approvingOrderIds = ConcurrentHashMap.newKeySet<Long>()
 
-    suspend fun hydrateForAdmin(): RelaySyncSummary = relaySync.hydrateForAdmin()
+    suspend fun hydrateForAdmin(): RelaySyncSummary {
+        val summary = relaySync.hydrateForAdmin()
+        syncVoucherCodeRecordsFromOrders()
+        purgeExpiredSoldVoucherCodes()
+        return summary
+    }
 
     suspend fun hydrateBarangaysOnly(): Triple<Int, Int, Boolean> = relaySync.hydrateBarangaysAndPromos()
 
@@ -159,8 +176,12 @@ class VoucherRepository(
 
     suspend fun hydrateActivationCodesOnly(): Pair<Int, Boolean> = relaySync.hydrateActivationCodes()
 
-    suspend fun hydrateForReseller(reseller: ResellerEntity): Pair<ResellerEntity, RelaySyncSummary> =
-        relaySync.hydrateForReseller(reseller)
+    suspend fun hydrateForReseller(reseller: ResellerEntity): Pair<ResellerEntity, RelaySyncSummary> {
+        val result = relaySync.hydrateForReseller(reseller)
+        syncVoucherCodeRecordsFromOrders()
+        purgeExpiredSoldVoucherCodes()
+        return result
+    }
 
     suspend fun fetchLatestResellerProfiles(reseller: ResellerEntity): ResellerProfilesFetchResult =
         relaySync.fetchLatestResellerProfiles(reseller)
@@ -170,6 +191,7 @@ class VoucherRepository(
     val activePromosFlow: Flow<List<TicketPromoEntity>> = ticketPromoDao.observeActivePromos()
     val allResellersFlow: Flow<List<ResellerEntity>> = resellerDao.observeAllResellers()
     val allOrdersFlow: Flow<List<VoucherOrderEntity>> = voucherOrderDao.observeAllOrders()
+    val allVoucherCodesFlow: Flow<List<VoucherCodeEntity>> = voucherCodeDao.observeAllCodes()
     val allBarangaysFlow: Flow<List<BarangayEntity>> = barangayDao.observeAllBarangays()
 
     fun observeBarangay(barangayId: Long): Flow<BarangayEntity?> =
@@ -189,6 +211,12 @@ class VoucherRepository(
 
     fun observeOrdersForReseller(resellerId: Long): Flow<List<VoucherOrderEntity>> =
         voucherOrderDao.observeOrdersForReseller(resellerId)
+
+    fun observeVoucherCodesForReseller(resellerId: Long): Flow<List<VoucherCodeEntity>> =
+        voucherCodeDao.observeCodesForReseller(resellerId)
+
+    fun observeVoucherCodesForBarangay(barangayId: Long): Flow<List<VoucherCodeEntity>> =
+        voucherCodeDao.observeCodesForBarangay(barangayId)
 
     fun observeReseller(resellerId: Long): Flow<ResellerEntity?> =
         resellerDao.observeById(resellerId)
@@ -233,7 +261,274 @@ class VoucherRepository(
                 // Repair any existing mojibake peso symbols (â‚± / â,± -> ₱) in place without resetting data
                 ticketPromoDao.repairPromoMojibake()
                 voucherOrderDao.repairPromoMojibake()
+                // Backfill individual voucher code lifecycle records and enforce 60-day Sold/Used retention cleanup
+                runCatching { syncVoucherCodeRecordsFromOrders() }
+                runCatching { purgeExpiredSoldVoucherCodes() }
             }
+        }
+    }
+
+    suspend fun syncVoucherCodeRecordsFromOrders(): Int = withContext(Dispatchers.IO) {
+        val approvedOrders = voucherOrderDao.getAllOrders()
+            .filter { it.status == VoucherOrderEntity.STATUS_APPROVED }
+        if (approvedOrders.isEmpty()) return@withContext 0
+        val barangays = barangayDao.getAllBarangays()
+        var insertedTotal = 0
+        for (order in approvedOrders) {
+            val entries = order.stubEntries()
+            if (entries.isEmpty()) continue
+            val resolvedBarangayId = order.barangayId ?: barangays.firstOrNull { b ->
+                order.originBarangay.isNotBlank() && (
+                    b.name.equals(order.originBarangay, ignoreCase = true) ||
+                        b.originLabel.equals(order.originBarangay, ignoreCase = true)
+                    )
+            }?.id
+            if (resolvedBarangayId != null) {
+                voucherCodeDao.linkOrderCodesToBarangay(order.id, resolvedBarangayId)
+            }
+            val now = order.approvedAt ?: order.createdAt
+            val entities = entries.map { entry ->
+                VoucherCodeEntity(
+                    orderId = order.id,
+                    resellerId = order.resellerId,
+                    resellerMobileNumber = order.resellerMobileNumber,
+                    barangayId = resolvedBarangayId,
+                    originBarangay = order.originBarangay,
+                    code = entry.code.trim(),
+                    unitPrice = if (entry.unitPrice > 0.0) entry.unitPrice else order.unitPrice,
+                    promoTitle = entry.promoTitle.ifBlank { order.promoTitle },
+                    mikrotikProfile = entry.mikrotikProfile.ifBlank { order.mikrotikProfile },
+                    hotspotHeaderName = order.hotspotHeaderName,
+                    mikrotikComment = order.mikrotikComment,
+                    uptimeSeconds = 0L,
+                    uptimeRaw = "0s",
+                    status = VoucherCodeEntity.STATUS_UNSOLD,
+                    usageReason = null,
+                    createdAt = now,
+                    usedAt = null
+                )
+            }
+            val insertedIds = voucherCodeDao.insertIgnoreAll(entities)
+            insertedTotal += insertedIds.count { it > 0L }
+        }
+        insertedTotal
+    }
+
+    suspend fun syncVoucherUsageFromMikrotik(
+        barangayIdFilter: Long? = null,
+        resellerIdFilter: Long? = null
+    ): AuthResult<TicketSyncSummary> = withContext(Dispatchers.IO) {
+        usageSyncMutex.withLock {
+            syncVoucherCodeRecordsFromOrders()
+
+            val allBarangays = barangayDao.getAllBarangays()
+            val targetBarangays = if (barangayIdFilter != null) {
+                allBarangays.filter { it.id == barangayIdFilter }
+            } else {
+                allBarangays
+            }
+            if (targetBarangays.isEmpty()) {
+                val purged = purgeExpiredSoldVoucherCodes()
+                return@withLock AuthResult.Success(
+                    TicketSyncSummary(newlyPurgedCount = purged)
+                )
+            }
+
+            var barangaysChecked = 0
+            var barangaysOnline = 0
+            var barangaysFailed = 0
+            var movedToSoldCount = 0
+            var lastError: String? = null
+            val affectedOrderIds = linkedSetOf<Long>()
+            val now = System.currentTimeMillis()
+
+            for (barangay in targetBarangays) {
+                val unlinkedMatches = listOf(barangay.name, barangay.originLabel)
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .flatMap { voucherCodeDao.getUnlinkedUnsoldCodesByOrigin(it) }
+                val rawUnsold = (voucherCodeDao.getUnsoldCodesForBarangay(barangay.id) + unlinkedMatches)
+                    .distinctBy { it.id }
+                val unsoldCodes = if (resellerIdFilter != null) {
+                    rawUnsold.filter { it.resellerId == resellerIdFilter }
+                } else {
+                    rawUnsold
+                }
+                if (unsoldCodes.isEmpty()) continue
+
+                if (barangay.remoteHostPort.isBlank() || barangay.apiUsername.isBlank()) {
+                    barangaysFailed++
+                    lastError = "Router host or API username missing for ${barangay.name}."
+                    continue
+                }
+
+                barangaysChecked++
+                val fetchResult = mikrotikClient.fetchHotspotUsersWithMode(
+                    routerHostPort = barangay.remoteHostPort,
+                    username = barangay.apiUsername,
+                    password = barangay.apiPassword,
+                    apiMode = barangay.apiMode
+                )
+
+                when (fetchResult) {
+                    is MikrotikResult.Error -> {
+                        // CRITICAL: Never move or delete any ticket when MikroTik API sync times out or is offline.
+                        barangaysFailed++
+                        lastError = "${barangay.name}: ${fetchResult.message}"
+                    }
+                    is MikrotikResult.Success -> {
+                        barangaysOnline++
+                        val routerUsersByName = fetchResult.data.associateBy {
+                            it.name.trim().lowercase(Locale.US)
+                        }
+                        for (ticket in unsoldCodes) {
+                            val codeKey = ticket.code.trim().lowercase(Locale.US)
+                            val routerUser = routerUsersByName[codeKey]
+                            when {
+                                routerUser == null -> {
+                                    // Expired or removed from router -> move to Sold / Used with used_at timestamp
+                                    val updated = voucherCodeDao.markCodeSoldUsed(
+                                        id = ticket.id,
+                                        status = VoucherCodeEntity.STATUS_SOLD_USED,
+                                        uptimeSeconds = ticket.uptimeSeconds,
+                                        uptimeRaw = ticket.uptimeRaw,
+                                        usageReason = VoucherCodeEntity.REASON_EXPIRED_REMOVED,
+                                        usedAt = now
+                                    )
+                                    if (updated > 0) {
+                                        movedToSoldCount++
+                                        affectedOrderIds.add(ticket.orderId)
+                                        voucherOrderDao.getOrderById(ticket.orderId)
+                                            ?.takeIf { it.remoteId.isNotBlank() }
+                                            ?.let { order ->
+                                                runCatching {
+                                                    mikrotikClient.markVoucherUsedOnServer(order.remoteId, ticket.code)
+                                                }
+                                            }
+                                    }
+                                }
+                                routerUser.uptimeSeconds > 0L -> {
+                                    // Active/used voucher (uptime > 0s) -> move to Sold / Used with used_at timestamp
+                                    val updated = voucherCodeDao.markCodeSoldUsed(
+                                        id = ticket.id,
+                                        status = VoucherCodeEntity.STATUS_SOLD_USED,
+                                        uptimeSeconds = routerUser.uptimeSeconds,
+                                        uptimeRaw = routerUser.uptime,
+                                        usageReason = VoucherCodeEntity.REASON_UPTIME,
+                                        usedAt = now
+                                    )
+                                    if (updated > 0) {
+                                        movedToSoldCount++
+                                        affectedOrderIds.add(ticket.orderId)
+                                        voucherOrderDao.getOrderById(ticket.orderId)
+                                            ?.takeIf { it.remoteId.isNotBlank() }
+                                            ?.let { order ->
+                                                runCatching {
+                                                    mikrotikClient.markVoucherUsedOnServer(order.remoteId, ticket.code)
+                                                }
+                                            }
+                                    }
+                                }
+                                else -> {
+                                    // uptime == 0s -> remains in Unsold (Unused)
+                                    voucherCodeDao.updateUnsoldUptime(
+                                        id = ticket.id,
+                                        uptimeSeconds = 0L,
+                                        uptimeRaw = routerUser.uptime.ifBlank { "0s" }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Recompute redeemedCount on affected orders (preserving all financial totals permanently)
+            for (orderId in affectedOrderIds) {
+                val order = voucherOrderDao.getOrderById(orderId) ?: continue
+                val soldInDb = voucherCodeDao.countSoldUsedForOrder(orderId)
+                val totalSold = maxOf(order.redeemedCount, soldInDb + order.purgedCodesCount)
+                    .coerceIn(0, order.quantity.coerceAtLeast(0))
+                val updatedBatchJson = if (order.batchItemsJson.isNotBlank()) {
+                    val soldCodeSet = voucherCodeDao.getCodesForOrder(orderId)
+                        .filter { it.status == VoucherCodeEntity.STATUS_SOLD_USED }
+                        .map { it.code.trim().lowercase(Locale.US) }
+                        .toSet()
+                    val updatedItems = order.lineItems().map { item ->
+                        val itemSold = item.generatedCodes.count {
+                            it.trim().lowercase(Locale.US) in soldCodeSet
+                        }
+                        item.copy(redeemedCount = maxOf(item.redeemedCount, itemSold).coerceIn(0, item.quantity))
+                    }
+                    VoucherOrderEntity.encodeLineItems(updatedItems)
+                } else {
+                    order.batchItemsJson
+                }
+                voucherOrderDao.updateOrder(
+                    order.copy(
+                        redeemedCount = totalSold,
+                        batchItemsJson = updatedBatchJson
+                    )
+                )
+            }
+
+            // Enforce 60-day retention auto-cleanup ONLY on Sold/Used codes past used_at + 60 days
+            val purgedCount = purgeExpiredSoldVoucherCodes(now)
+
+            AuthResult.Success(
+                TicketSyncSummary(
+                    barangaysChecked = barangaysChecked,
+                    barangaysOnline = barangaysOnline,
+                    barangaysFailed = barangaysFailed,
+                    movedToSoldCount = movedToSoldCount,
+                    newlyPurgedCount = purgedCount,
+                    errorMessage = lastError
+                )
+            )
+        }
+    }
+
+    suspend fun purgeExpiredSoldVoucherCodes(
+        nowMillis: Long = System.currentTimeMillis()
+    ): Int = withContext(Dispatchers.IO) {
+        val cutoffMillis = nowMillis - VoucherCodeEntity.RETENTION_MILLIS
+        val expiredCodes = voucherCodeDao.getExpiredSoldCodes(cutoffMillis)
+        if (expiredCodes.isEmpty()) return@withContext 0
+
+        database.withTransaction {
+            val byOrder = expiredCodes.groupBy { it.orderId }
+            for ((orderId, orderExpired) in byOrder) {
+                val order = voucherOrderDao.getOrderById(orderId) ?: continue
+                val expiredSet = orderExpired.map { it.code.trim().lowercase(Locale.US) }.toSet()
+                val keptCodes = order.codesList().filter {
+                    it.trim().lowercase(Locale.US) !in expiredSet
+                }
+                val newBatchJson = if (order.batchItemsJson.isNotBlank()) {
+                    // Strip ONLY individual purged codes; keep quantity, lineTotal, discountAmount, netAmountToPay & redeemedCount permanently!
+                    val updatedItems = order.lineItems().map { item ->
+                        item.copy(
+                            generatedCodes = item.generatedCodes.filter {
+                                it.trim().lowercase(Locale.US) !in expiredSet
+                            }
+                        )
+                    }
+                    VoucherOrderEntity.encodeLineItems(updatedItems)
+                } else {
+                    ""
+                }
+                val newPurgedCount = order.purgedCodesCount + expiredSet.size
+                val preservedRedeemed = maxOf(order.redeemedCount, newPurgedCount)
+                    .coerceIn(0, order.quantity.coerceAtLeast(0))
+                voucherOrderDao.updateOrder(
+                    order.copy(
+                        generatedCodes = keptCodes.joinToString("\n"),
+                        batchItemsJson = newBatchJson,
+                        purgedCodesCount = newPurgedCount,
+                        redeemedCount = preservedRedeemed
+                    )
+                )
+            }
+            voucherCodeDao.purgeExpiredSoldCodes(cutoffMillis)
         }
     }
     private val relayBaseUrl = "http://207.148.65.231:3001"
@@ -1754,16 +2049,39 @@ private fun syncBarangayToRelay(
                 return@withTransaction AuthResult.Error("Order was already modified. Please refresh.")
             }
 
-            AuthResult.Success(
-                order.copy(
-                    status = VoucherOrderEntity.STATUS_APPROVED,
-                    generatedCodes = codesJoined,
-                    batchItemsJson = updatedBatchJson,
-                    mikrotikComment = mikhmonComment,
-                    hotspotHeaderName = headerSnapshot,
-                    approvedAt = approvalTime
-                )
+            val approvedOrder = order.copy(
+                status = VoucherOrderEntity.STATUS_APPROVED,
+                generatedCodes = codesJoined,
+                batchItemsJson = updatedBatchJson,
+                mikrotikComment = mikhmonComment,
+                hotspotHeaderName = headerSnapshot,
+                approvedAt = approvalTime
             )
+            val newCodeEntities = approvedOrder.stubEntries().map { entry ->
+                VoucherCodeEntity(
+                    orderId = approvedOrder.id,
+                    resellerId = approvedOrder.resellerId,
+                    resellerMobileNumber = approvedOrder.resellerMobileNumber,
+                    barangayId = approvedOrder.barangayId,
+                    originBarangay = approvedOrder.originBarangay,
+                    code = entry.code.trim(),
+                    unitPrice = if (entry.unitPrice > 0.0) entry.unitPrice else approvedOrder.unitPrice,
+                    promoTitle = entry.promoTitle.ifBlank { approvedOrder.promoTitle },
+                    mikrotikProfile = entry.mikrotikProfile.ifBlank { approvedOrder.mikrotikProfile },
+                    hotspotHeaderName = headerSnapshot,
+                    mikrotikComment = mikhmonComment,
+                    uptimeSeconds = 0L,
+                    uptimeRaw = "0s",
+                    status = VoucherCodeEntity.STATUS_UNSOLD,
+                    usageReason = null,
+                    createdAt = approvalTime,
+                    usedAt = null
+                )
+            }
+            if (newCodeEntities.isNotEmpty()) {
+                voucherCodeDao.insertIgnoreAll(newCodeEntities)
+            }
+            AuthResult.Success(approvedOrder)
         }
         if (result is AuthResult.Success) {
             runCatching { relaySync.pushOrderApprovalToServer(result.data) }

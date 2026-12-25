@@ -165,6 +165,11 @@ fun HotspotVoucherNavHost(
                 allBarangays = dashboardState.allBarangays,
                 allResellers = dashboardState.allResellers,
                 allOrders = dashboardState.allOrders,
+                allVoucherCodes = dashboardState.allVoucherCodes,
+                isSyncingTicketUsage = dashboardState.isSyncingTicketUsage,
+                onSyncTicketUsage = {
+                    dashboardViewModel.syncTicketUsageForAdmin(barangayId = null, showFeedback = true)
+                },
                 isLoading = authState.isLoading || dashboardState.isBusy,
                 credentialUpdateError = authState.adminCredentialUpdateError,
                 credentialUpdateSuccess = authState.adminCredentialUpdateSuccess,
@@ -473,6 +478,12 @@ fun HotspotVoucherNavHost(
                 adminSettings = dashboardState.adminSettings,
                 activePromos = dashboardState.resellerProfiles,
                 orders = dashboardState.resellerOrders,
+                voucherCodes = dashboardState.resellerVoucherCodes,
+                isSyncingTicketUsage = dashboardState.isSyncingTicketUsage,
+                onSyncTicketUsage = {
+                    val targetId = (dashboardState.currentReseller ?: loggedInReseller)?.id
+                    dashboardViewModel.syncTicketUsageForReseller(resellerId = targetId, showFeedback = true)
+                },
                 pendingReceiptImagePath = dashboardState.pendingReceiptImagePath,
                 orderDraft = dashboardState.orderDraft,
                 selectedPrinterName = dashboardState.selectedPrinterName,

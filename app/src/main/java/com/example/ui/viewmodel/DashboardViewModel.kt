@@ -9,6 +9,7 @@ import com.example.data.local.entity.AdminSettingsEntity
 import com.example.data.local.entity.BarangayEntity
 import com.example.data.local.entity.ResellerEntity
 import com.example.data.local.entity.TicketPromoEntity
+import com.example.data.local.entity.VoucherCodeEntity
 import com.example.data.local.entity.VoucherOrderEntity
 import com.example.data.repository.AuthResult
 import com.example.data.repository.CartItemRequest
@@ -48,8 +49,11 @@ data class DashboardUiState(
     val activePromos: List<TicketPromoEntity> = emptyList(),
     val allResellers: List<ResellerEntity> = emptyList(),
     val allOrders: List<VoucherOrderEntity> = emptyList(),
+    val allVoucherCodes: List<VoucherCodeEntity> = emptyList(),
     val currentReseller: ResellerEntity? = null,
     val resellerOrders: List<VoucherOrderEntity> = emptyList(),
+    val resellerVoucherCodes: List<VoucherCodeEntity> = emptyList(),
+    val isSyncingTicketUsage: Boolean = false,
     val isBusy: Boolean = false,
     val adminFeedbackMessage: String? = null,
     val adminFeedbackIsError: Boolean = false,
@@ -125,18 +129,25 @@ class DashboardViewModel(
         }
 
         viewModelScope.launch {
+            repository.allVoucherCodesFlow.collect { codes ->
+                _uiState.update { state -> state.copy(allVoucherCodes = codes) }
+            }
+        }
+
+        viewModelScope.launch {
             activeResellerId.flatMapLatest { id ->
                 if (id == null) {
-                    flowOf(null to emptyList<VoucherOrderEntity>())
+                    flowOf(Triple<ResellerEntity?, List<VoucherOrderEntity>, List<VoucherCodeEntity>>(null, emptyList(), emptyList()))
                 } else {
                     combine(
                         repository.observeReseller(id),
-                        repository.observeOrdersForReseller(id)
-                    ) { reseller, orders ->
-                        reseller to orders
+                        repository.observeOrdersForReseller(id),
+                        repository.observeVoucherCodesForReseller(id)
+                    ) { reseller, orders, codes ->
+                        Triple(reseller, orders, codes)
                     }
                 }
-            }.collect { (reseller, orders) ->
+            }.collect { (reseller, orders, codes) ->
                 _uiState.update { state ->
                     val mergedReseller = when {
                         reseller == null -> state.currentReseller?.takeIf { activeResellerId.value != null }
@@ -152,7 +163,8 @@ class DashboardViewModel(
                     }
                     state.copy(
                         currentReseller = mergedReseller,
-                        resellerOrders = orders
+                        resellerOrders = orders,
+                        resellerVoucherCodes = codes
                     )
                 }
             }
@@ -1704,6 +1716,130 @@ class DashboardViewModel(
                         )
                     }
                     onComplete(errMsg, true)
+                }
+            )
+        }
+    }
+
+    fun syncTicketUsageForAdmin(barangayId: Long? = null, showFeedback: Boolean = true) {
+        if (_uiState.value.isSyncingTicketUsage) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncingTicketUsage = true) }
+            val result = runCatching {
+                repository.syncVoucherUsageFromMikrotik(barangayIdFilter = barangayId)
+            }
+            result.fold(
+                onSuccess = { authResult ->
+                    when (authResult) {
+                        is AuthResult.Success -> {
+                            val s = authResult.data
+                            val msg = buildString {
+                                if (s.barangaysChecked == 0 && s.newlyPurgedCount == 0) {
+                                    append("No unsold tickets pending MikroTik usage sync.")
+                                } else if (s.barangaysFailed > 0 && s.barangaysOnline == 0) {
+                                    append("MikroTik sync offline/timed out — no tickets were changed or deleted.")
+                                    s.errorMessage?.let { append(" ($it)") }
+                                } else {
+                                    append("Synced ${s.barangaysOnline}/${s.barangaysChecked} routers")
+                                    append(" • ${s.movedToSoldCount} moved to Sold / Used")
+                                    if (s.newlyPurgedCount > 0) {
+                                        append(" • ${s.newlyPurgedCount} expired (>60d) purged")
+                                    }
+                                    if (s.barangaysFailed > 0) {
+                                        append(" • ${s.barangaysFailed} offline (kept safely)")
+                                    }
+                                }
+                            }
+                            _uiState.update {
+                                it.copy(
+                                    isSyncingTicketUsage = false,
+                                    adminFeedbackMessage = if (showFeedback) msg else it.adminFeedbackMessage,
+                                    adminFeedbackIsError = if (showFeedback) (s.barangaysFailed > 0 && s.barangaysOnline == 0) else it.adminFeedbackIsError
+                                )
+                            }
+                        }
+                        is AuthResult.Error -> {
+                            _uiState.update {
+                                it.copy(
+                                    isSyncingTicketUsage = false,
+                                    adminFeedbackMessage = if (showFeedback) authResult.message else it.adminFeedbackMessage,
+                                    adminFeedbackIsError = if (showFeedback) true else it.adminFeedbackIsError
+                                )
+                            }
+                        }
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            isSyncingTicketUsage = false,
+                            adminFeedbackMessage = if (showFeedback) {
+                                "MikroTik sync failed safely — no tickets deleted. ${err.message.orEmpty()}".trim()
+                            } else it.adminFeedbackMessage,
+                            adminFeedbackIsError = if (showFeedback) true else it.adminFeedbackIsError
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun syncTicketUsageForReseller(resellerId: Long?, showFeedback: Boolean = true) {
+        if (resellerId == null || _uiState.value.isSyncingTicketUsage) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncingTicketUsage = true) }
+            val result = runCatching {
+                repository.syncVoucherUsageFromMikrotik(resellerIdFilter = resellerId)
+            }
+            result.fold(
+                onSuccess = { authResult ->
+                    when (authResult) {
+                        is AuthResult.Success -> {
+                            val s = authResult.data
+                            val msg = buildString {
+                                if (s.barangaysChecked == 0 && s.newlyPurgedCount == 0) {
+                                    append("All tickets are already up to date.")
+                                } else if (s.barangaysFailed > 0 && s.barangaysOnline == 0) {
+                                    append("Router offline/timed out — no tickets were changed or deleted.")
+                                } else {
+                                    append("Ticket usage updated • ${s.movedToSoldCount} moved to Sold / Used")
+                                    if (s.newlyPurgedCount > 0) {
+                                        append(" • ${s.newlyPurgedCount} expired (>60d) purged")
+                                    }
+                                    if (s.barangaysFailed > 0) {
+                                        append(" • Router offline (tickets kept safely)")
+                                    }
+                                }
+                            }
+                            _uiState.update {
+                                it.copy(
+                                    isSyncingTicketUsage = false,
+                                    resellerFeedbackMessage = if (showFeedback) msg else it.resellerFeedbackMessage,
+                                    resellerFeedbackIsError = if (showFeedback) (s.barangaysFailed > 0 && s.barangaysOnline == 0) else it.resellerFeedbackIsError
+                                )
+                            }
+                        }
+                        is AuthResult.Error -> {
+                            _uiState.update {
+                                it.copy(
+                                    isSyncingTicketUsage = false,
+                                    resellerFeedbackMessage = if (showFeedback) authResult.message else it.resellerFeedbackMessage,
+                                    resellerFeedbackIsError = if (showFeedback) true else it.resellerFeedbackIsError
+                                )
+                            }
+                        }
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            isSyncingTicketUsage = false,
+                            resellerFeedbackMessage = if (showFeedback) {
+                                "Sync failed safely — no tickets deleted. ${err.message.orEmpty()}".trim()
+                            } else it.resellerFeedbackMessage,
+                            resellerFeedbackIsError = if (showFeedback) true else it.resellerFeedbackIsError
+                        )
+                    }
                 }
             )
         }

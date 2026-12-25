@@ -106,6 +106,46 @@ app.post("/api/hotspot/voucher", async (req, res) => {
   }
 });
 
+app.post("/api/hotspot/users", async (req, res) => {
+  try {
+    const b = req.body || {};
+    let brList = [];
+    try { brList = JSON.parse(fs.readFileSync(BARANGAYS_FILE, "utf8")); } catch (_) {}
+    const br = Array.isArray(brList)
+      ? (brList.find(x => [x.id, x.code, x.name, x.slug, x.host, x.routerHost].filter(Boolean).includes(b.barangayId || b.barangay || b.routerId || b.host || b.routerHost)) || {})
+      : {};
+    const rawHp = String(b.routerHostPort || b.hostPort || br.remoteHostPort || "");
+    const [hpHost, hpPort] = rawHp.includes(":") ? rawHp.split(":") : [rawHp, ""];
+    const host = b.host || b.routerHost || b.routerIp || b.ip || hpHost || br.host || br.routerHost || br.ip || br.routerIp || "";
+    const port = Number(b.port || b.routerPort || hpPort || br.port || br.routerPort || 8728);
+    const user = b.username || b.user || b.apiUser || br.apiUsername || br.username || br.user || br.apiUser || "";
+    const password = b.password || b.apiPassword || br.apiPassword || br.password || "";
+    if (!host || !user) {
+      return res.status(400).json({ ok: false, error: "Missing host/user" });
+    }
+    let c;
+    try {
+      c = await connRouter({ host, port, user, password });
+      const rows = await c.write("/ip/hotspot/user/print");
+      await c.close();
+      const users = (Array.isArray(rows) ? rows : []).map(u => ({
+        name: u.name || "",
+        uptime: u.uptime || "0s",
+        limitUptime: u["limit-uptime"] || "",
+        profile: u.profile || "",
+        comment: u.comment || "",
+        disabled: u.disabled === "true" || u.disabled === true
+      }));
+      return res.json({ ok: true, users });
+    } catch (e) {
+      if (c) try { await c.close(); } catch (_) {}
+      return res.status(502).json({ ok: false, error: e.message || "Router offline or timed out" });
+    }
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message || "Server error" });
+  }
+});
+
 app.get("/api/barangays", (req, res) => {
   res.json({ ok: true, barangays: loadBarangays() });
 });

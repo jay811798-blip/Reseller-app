@@ -12,6 +12,7 @@ import com.example.data.local.dao.AdminSettingsDao
 import com.example.data.local.dao.BarangayDao
 import com.example.data.local.dao.ResellerDao
 import com.example.data.local.dao.TicketPromoDao
+import com.example.data.local.dao.VoucherCodeDao
 import com.example.data.local.dao.VoucherOrderDao
 import com.example.data.local.entity.ActivationCodeEntity
 import com.example.data.local.entity.AdminEntity
@@ -19,6 +20,7 @@ import com.example.data.local.entity.AdminSettingsEntity
 import com.example.data.local.entity.BarangayEntity
 import com.example.data.local.entity.ResellerEntity
 import com.example.data.local.entity.TicketPromoEntity
+import com.example.data.local.entity.VoucherCodeEntity
 import com.example.data.local.entity.VoucherOrderEntity
 
 @Database(
@@ -29,9 +31,10 @@ import com.example.data.local.entity.VoucherOrderEntity
         AdminSettingsEntity::class,
         TicketPromoEntity::class,
         VoucherOrderEntity::class,
+        VoucherCodeEntity::class,
         BarangayEntity::class
     ],
-    version = 8,
+    version = 9,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -41,6 +44,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun adminSettingsDao(): AdminSettingsDao
     abstract fun ticketPromoDao(): TicketPromoDao
     abstract fun voucherOrderDao(): VoucherOrderDao
+    abstract fun voucherCodeDao(): VoucherCodeDao
     abstract fun barangayDao(): BarangayDao
 
     companion object {
@@ -194,6 +198,48 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `voucher_orders` ADD COLUMN `purgedCodesCount` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `voucher_codes` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `orderId` INTEGER NOT NULL,
+                        `resellerId` INTEGER NOT NULL,
+                        `resellerMobileNumber` TEXT NOT NULL,
+                        `barangayId` INTEGER,
+                        `originBarangay` TEXT NOT NULL,
+                        `code` TEXT NOT NULL,
+                        `unitPrice` REAL NOT NULL,
+                        `promoTitle` TEXT NOT NULL,
+                        `mikrotikProfile` TEXT NOT NULL,
+                        `hotspotHeaderName` TEXT NOT NULL,
+                        `mikrotikComment` TEXT NOT NULL,
+                        `uptimeSeconds` INTEGER NOT NULL,
+                        `uptimeRaw` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `usageReason` TEXT,
+                        `createdAt` INTEGER NOT NULL,
+                        `used_at` INTEGER
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_voucher_codes_orderId_code` ON `voucher_codes` (`orderId`, `code`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_voucher_codes_status_used_at` ON `voucher_codes` (`status`, `used_at`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_voucher_codes_barangayId_status` ON `voucher_codes` (`barangayId`, `status`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_voucher_codes_resellerId_status` ON `voucher_codes` (`resellerId`, `status`)"
+                )
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -208,7 +254,8 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_4_5,
                         MIGRATION_5_6,
                         MIGRATION_6_7,
-                        MIGRATION_7_8
+                        MIGRATION_7_8,
+                        MIGRATION_8_9
                     )
                     .build()
                     .also { INSTANCE = it }

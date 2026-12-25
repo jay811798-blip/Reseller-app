@@ -1420,12 +1420,14 @@ class RelaySyncRepository(
 
         if (match != null) {
             val localCodes = match.codesList()
-            val mergedCodes = if (codes.size >= localCodes.size && codes.isNotEmpty()) {
-                codes.joinToString("\n")
-            } else {
-                match.generatedCodes
+            val hasPurgedCodes = match.purgedCodesCount > 0
+            val mergedCodes = when {
+                hasPurgedCodes -> match.generatedCodes
+                codes.size >= localCodes.size && codes.isNotEmpty() -> codes.joinToString("\n")
+                else -> match.generatedCodes
             }
             val mergedBatchJson = when {
+                hasPurgedCodes -> match.batchItemsJson
                 match.status == VoucherOrderEntity.STATUS_PROCESSING && match.batchItemsJson.isNotBlank() ->
                     match.batchItemsJson
                 batchItemsJson.isNotBlank() -> batchItemsJson

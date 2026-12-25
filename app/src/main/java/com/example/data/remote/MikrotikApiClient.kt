@@ -18,6 +18,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 
 sealed interface MikrotikResult<out T> {
@@ -29,6 +30,16 @@ data class MikrotikSystemInfo(
     val boardName: String,
     val version: String,
     val platform: String
+)
+
+data class MikrotikHotspotUser(
+    val name: String,
+    val uptime: String = "0s",
+    val uptimeSeconds: Long = 0L,
+    val limitUptime: String = "",
+    val profile: String = "",
+    val comment: String = "",
+    val disabled: Boolean = false
 )
 
 data class RelayResellerProfile(
@@ -140,6 +151,14 @@ suspend fun saveRouterSettings(
         code: String,
         relayBaseUrl: String = "http://207.148.65.231:3001"
     ): MikrotikResult<Unit>
+
+    suspend fun fetchHotspotUsersWithMode(
+        routerHostPort: String,
+        username: String,
+        password: String,
+        apiMode: String
+    ): MikrotikResult<List<MikrotikHotspotUser>> =
+        MikrotikResult.Error("Hotspot user sync is not implemented.")
 
 }
 
@@ -1014,6 +1033,188 @@ if (parseError != null || json == null) {
         }
     }
 
+    override suspend fun fetchHotspotUsersWithMode(
+        routerHostPort: String,
+        username: String,
+        password: String,
+        apiMode: String
+    ): MikrotikResult<List<MikrotikHotspotUser>> {
+        val trimmedHost = routerHostPort.trim()
+        val trimmedUser = username.trim()
+        if (trimmedHost.isEmpty()) {
+            return MikrotikResult.Error("Enter a valid Remote Host / IP & Port.")
+        }
+        if (trimmedUser.isEmpty()) {
+            return MikrotikResult.Error("RouterOS API username is required.")
+        }
+
+        val normalizedRelay = normalizeRelayBaseUrl(relayBaseUrl)
+        if (normalizedRelay != null) {
+            return fetchHotspotUsersViaRelay(
+                relayUrl = normalizedRelay,
+                routerHostPort = trimmedHost,
+                username = trimmedUser,
+                password = password,
+                apiMode = apiMode
+            )
+        }
+
+        if (relayBaseUrl.isNotBlank()) {
+            return MikrotikResult.Error(
+                "Invalid backend relay URL configured in MIKROTIK_RELAY_BASE_URL."
+            )
+        }
+
+        return if (apiMode == BarangayEntity.API_MODE_ROUTEROS_8728) {
+            MikrotikResult.Error(
+                "Backend API relay not configured for RouterOS API (8728). Cannot sync /ip/hotspot/user."
+            )
+        } else {
+            fetchHotspotUsersRestDirect(trimmedHost, trimmedUser, password)
+        }
+    }
+
+    private suspend fun fetchHotspotUsersViaRelay(
+        relayUrl: String,
+        routerHostPort: String,
+        username: String,
+        password: String,
+        apiMode: String
+    ): MikrotikResult<List<MikrotikHotspotUser>> = withContext(Dispatchers.IO) {
+        val targetValidationError = validateTargetForMode(routerHostPort, apiMode)
+        if (targetValidationError != null) {
+            return@withContext MikrotikResult.Error(targetValidationError)
+        }
+
+        val parsedHostPort = parseHostAndPort(routerHostPort, DEFAULT_ROUTEROS_API_PORT)
+        val payload = JSONObject().apply {
+            if (parsedHostPort != null) {
+                put("host", parsedHostPort.first)
+                put("port", parsedHostPort.second)
+            }
+            put("hostPort", routerHostPort)
+            put("routerHostPort", routerHostPort)
+            put("apiMode", apiMode)
+            put("username", username)
+            put("user", username)
+            put("password", password)
+        }.toString()
+
+        val request = buildRelayRequest(
+            url = "$relayUrl$RELAY_LIST_USERS_PATH",
+            jsonPayload = payload
+        )
+
+        return@withContext try {
+            client.newCall(request).execute().use { response ->
+                val rawBody = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    return@use MikrotikResult.Error(
+                        formatHttpError(
+                            code = response.code,
+                            rawBody = rawBody,
+                            target = routerHostPort,
+                            viaRelay = true
+                        )
+                    )
+                }
+                val (json, parseError) = parseJsonOrError(rawBody, response.code, RELAY_LIST_USERS_PATH)
+                if (parseError != null || json == null) {
+                    return@use MikrotikResult.Error(parseError ?: "Invalid hotspot users response.")
+                }
+                if (json.has("ok") && !json.optBoolean("ok", true)) {
+                    return@use MikrotikResult.Error(formatRelayJsonError(json, routerHostPort))
+                }
+                val usersArr = json.optJSONArray("users") ?: json.optJSONArray("data")
+                    ?: return@use MikrotikResult.Error("Relay response missing 'users' list for /ip/hotspot/user.")
+                MikrotikResult.Success(parseHotspotUsersArray(usersArr))
+            }
+        } catch (e: IOException) {
+            MikrotikResult.Error(
+                classifyNetworkError(
+                    error = e,
+                    target = routerHostPort,
+                    viaRelay = true
+                )
+            )
+        }
+    }
+
+    private suspend fun fetchHotspotUsersRestDirect(
+        routerIp: String,
+        username: String,
+        password: String
+    ): MikrotikResult<List<MikrotikHotspotUser>> = withContext(Dispatchers.IO) {
+        val baseUrl = normalizeBaseUrl(routerIp)
+            ?: return@withContext MikrotikResult.Error("Invalid Router Host/IP or URL: \"$routerIp\"")
+
+        val request = Request.Builder()
+            .url("$baseUrl/rest/ip/hotspot/user")
+            .header("Authorization", Credentials.basic(username, password))
+            .header("Accept", "application/json")
+            .get()
+            .build()
+
+        return@withContext try {
+            client.newCall(request).execute().use { response ->
+                val rawBody = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    return@use MikrotikResult.Error(
+                        formatHttpError(
+                            code = response.code,
+                            rawBody = rawBody,
+                            target = routerIp,
+                            viaRelay = false
+                        )
+                    )
+                }
+                val trimmed = rawBody.trim()
+                if (!trimmed.startsWith("[")) {
+                    return@use MikrotikResult.Error("Unexpected non-array response from /rest/ip/hotspot/user.")
+                }
+                val arr = runCatching { JSONArray(trimmed) }.getOrNull()
+                    ?: return@use MikrotikResult.Error("Invalid JSON array from /rest/ip/hotspot/user.")
+                MikrotikResult.Success(parseHotspotUsersArray(arr))
+            }
+        } catch (e: IOException) {
+            MikrotikResult.Error(
+                classifyNetworkError(
+                    error = e,
+                    target = routerIp,
+                    viaRelay = false
+                )
+            )
+        }
+    }
+
+    private fun parseHotspotUsersArray(arr: JSONArray): List<MikrotikHotspotUser> {
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val name = obj.optString("name").ifBlank { obj.optString("code") }.trim()
+                if (name.isEmpty()) continue
+                val uptimeRaw = obj.optString("uptime").ifBlank { "0s" }.trim()
+                val uptimeSec = parseRouterOsDurationToSeconds(uptimeRaw)
+                val limitUptime = obj.optString("limit-uptime").ifBlank { obj.optString("limitUptime") }.trim()
+                val profile = obj.optString("profile").trim()
+                val comment = obj.optString("comment").trim()
+                val disabled = obj.optString("disabled").equals("true", ignoreCase = true) ||
+                    obj.optBoolean("disabled", false)
+                add(
+                    MikrotikHotspotUser(
+                        name = name,
+                        uptime = uptimeRaw,
+                        uptimeSeconds = uptimeSec,
+                        limitUptime = limitUptime,
+                        profile = profile,
+                        comment = comment,
+                        disabled = disabled
+                    )
+                )
+            }
+        }
+    }
+
     private fun validateTargetForMode(hostPort: String, apiMode: String): String? {
         return if (apiMode == BarangayEntity.API_MODE_ROUTEROS_8728) {
             if (parseHostAndPort(hostPort, DEFAULT_ROUTEROS_API_PORT) == null) {
@@ -1034,7 +1235,40 @@ if (parseError != null || json == null) {
         const val DEFAULT_ROUTEROS_API_PORT = 8728
         const val RELAY_TEST_PATH = "/test-connection"
         const val RELAY_CREATE_USER_PATH = "/generate-voucher"
+        const val RELAY_LIST_USERS_PATH = "/api/hotspot/users"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        fun parseRouterOsDurationToSeconds(raw: String?): Long {
+            val clean = raw?.trim()?.lowercase()?.replace(" ", "").orEmpty()
+            if (clean.isEmpty() || clean == "0" || clean == "0s" || clean == "00:00:00") return 0L
+            var total = 0L
+            var remaining = clean
+            val unitRegex = Regex("""(\d+)([wdhms])""")
+            var matchedAny = false
+            unitRegex.findAll(remaining).forEach { m ->
+                matchedAny = true
+                val value = m.groupValues[1].toLongOrNull() ?: 0L
+                total += when (m.groupValues[2]) {
+                    "w" -> value * 604_800L
+                    "d" -> value * 86_400L
+                    "h" -> value * 3_600L
+                    "m" -> value * 60L
+                    "s" -> value
+                    else -> 0L
+                }
+            }
+            if (matchedAny) {
+                remaining = remaining.replace(unitRegex, "")
+            }
+            val clockMatch = Regex("""(\d+):(\d{1,2})(?::(\d{1,2}))?""").find(remaining)
+            if (clockMatch != null) {
+                val h = clockMatch.groupValues[1].toLongOrNull() ?: 0L
+                val m = clockMatch.groupValues[2].toLongOrNull() ?: 0L
+                val s = clockMatch.groupValues[3].toLongOrNull() ?: 0L
+                total += h * 3_600L + m * 60L + s
+            }
+            return total.coerceAtLeast(0L)
+        }
 
         internal fun resolveRelayBaseUrl(
             primary: String?,
