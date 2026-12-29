@@ -725,7 +725,7 @@ object StorageHelper {
         val pricePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.BLACK
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            textSize = 7.8f
+            textSize = 9.8f
             textAlign = Paint.Align.RIGHT
         }
         val codePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -790,8 +790,8 @@ object StorageHelper {
             // Header + Barangay
             canvas.drawText(headerName.take(15), left + pad, top + 8.5f, headerPaint)
             canvas.drawText(barangayLabel.take(20), left + pad, top + 15.5f, barangayPaint)
-            // Price top-right
-            canvas.drawText(priceText, right - pad, top + 11f, pricePaint)
+            // Price top-right (72.6% of 13.5f voucher code size)
+            canvas.drawText(priceText, right - pad, top + 12f, pricePaint)
 
             // Centered bold voucher code
             val centerX = (left + right) / 2f
@@ -888,8 +888,8 @@ object StorageHelper {
                         )
                     )
                     appendLine(
-                        "BT /F1 7.8 Tf 0 0 0 rg %.2f %.2f Td (%s) Tj ET".format(
-                            Locale.US, left + cardWidth - 5f - priceText.length * 4.5f, pdfTop - 11f, escapePdfText(priceText)
+                        "BT /F1 9.8 Tf 0 0 0 rg %.2f %.2f Td (%s) Tj ET".format(
+                            Locale.US, left + cardWidth - 5f - priceText.length * 5.6f, pdfTop - 12f, escapePdfText(priceText)
                         )
                     )
                     // Centered bold voucher code

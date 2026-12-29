@@ -42,6 +42,18 @@ data class MikrotikHotspotUser(
     val disabled: Boolean = false
 )
 
+data class MikrotikBatchVoucherResult(
+    val createdCodes: List<String> = emptyList(),
+    val existingCodes: List<String> = emptyList(),
+    val failedCodes: List<String> = emptyList(),
+    val totalForComment: Int? = null,
+    val persistedToServer: Boolean = false,
+    val serverStatus: String = ""
+) {
+    val confirmedCodes: List<String>
+        get() = (existingCodes + createdCodes).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+}
+
 data class RelayResellerProfile(
     val id: String,
     val name: String,
@@ -160,6 +172,24 @@ suspend fun saveRouterSettings(
         apiMode: String
     ): MikrotikResult<List<MikrotikHotspotUser>> =
         MikrotikResult.Error("Hotspot user sync is not implemented.")
+
+    suspend fun generateVouchersBatchWithMode(
+        routerHostPort: String,
+        username: String,
+        password: String,
+        server: String,
+        profile: String,
+        codes: List<String>,
+        comment: String,
+        apiMode: String,
+        ticketId: String = "",
+        orderId: Long = 0L,
+        requestedQty: Int = 0,
+        limitUptime: String = "",
+        promoTitle: String = "",
+        unitPrice: Double = 0.0
+    ): MikrotikResult<MikrotikBatchVoucherResult> =
+        MikrotikResult.Error("Batch voucher generation is not implemented.")
 
 }
 
@@ -930,6 +960,163 @@ if (parseError != null || json == null) {
         }
     }
 
+    override suspend fun generateVouchersBatchWithMode(
+        routerHostPort: String,
+        username: String,
+        password: String,
+        server: String,
+        profile: String,
+        codes: List<String>,
+        comment: String,
+        apiMode: String,
+        ticketId: String,
+        orderId: Long,
+        requestedQty: Int,
+        limitUptime: String,
+        promoTitle: String,
+        unitPrice: Double
+    ): MikrotikResult<MikrotikBatchVoucherResult> = withContext(Dispatchers.IO) {
+        val cleanCodes = codes.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanCodes.isEmpty()) {
+            return@withContext MikrotikResult.Success(MikrotikBatchVoucherResult())
+        }
+        val trimmedHost = routerHostPort.trim()
+        val trimmedUser = username.trim()
+        if (trimmedHost.isEmpty() || trimmedUser.isEmpty()) {
+            return@withContext MikrotikResult.Error(
+                "Router Host/IP and API Username are required before generating vouchers."
+            )
+        }
+
+        val relayUrl = normalizeRelayBaseUrl(relayBaseUrl)
+            ?: return@withContext MikrotikResult.Error(
+                "Invalid or missing MIKROTIK_RELAY_BASE_URL for $RELAY_BATCH_GENERATE_PATH."
+            )
+        val targetValidationError = validateTargetForMode(trimmedHost, apiMode)
+        if (targetValidationError != null) {
+            return@withContext MikrotikResult.Error(targetValidationError)
+        }
+
+        val parsedHostPort = parseHostAndPort(trimmedHost, DEFAULT_ROUTEROS_API_PORT)
+        val codesArr = JSONArray().apply { cleanCodes.forEach { put(it) } }
+        val effectiveLimit = limitUptime.trim()
+        val payload = JSONObject().apply {
+            if (parsedHostPort != null) {
+                put("host", parsedHostPort.first)
+                put("port", parsedHostPort.second)
+            }
+            put("hostPort", trimmedHost)
+            put("routerHostPort", trimmedHost)
+            put("apiMode", apiMode)
+            put("username", trimmedUser)
+            put("user", trimmedUser)
+            put("password", password)
+            put("server", server.ifBlank { "all" })
+            put("profile", profile)
+            put("comment", comment)
+            put("codes", codesArr)
+            put("quantity", cleanCodes.size)
+            put("chunkSize", cleanCodes.size)
+            put("idempotent", true)
+            if (requestedQty > 0) put("requestedQty", requestedQty)
+            if (ticketId.isNotBlank()) put("ticketId", ticketId)
+            if (orderId > 0L) put("orderId", orderId)
+            if (effectiveLimit.isNotEmpty()) put("limitUptime", effectiveLimit)
+            if (promoTitle.isNotBlank()) put("promo", promoTitle)
+            if (unitPrice > 0.0) put("unitPrice", unitPrice)
+        }.toString()
+
+        val request = buildRelayRequest(
+            url = "$relayUrl$RELAY_BATCH_GENERATE_PATH",
+            jsonPayload = payload
+        )
+        val batchClient = client.newBuilder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .build()
+
+        return@withContext try {
+            batchClient.newCall(request).execute().use { response ->
+                val rawBody = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    val msg = if (response.code == 404) {
+                        "Relay endpoint $RELAY_BATCH_GENERATE_PATH not found (HTTP 404). Update /opt/mikrotik-relay/index.js and restart the relay."
+                    } else {
+                        formatHttpError(
+                            code = response.code,
+                            rawBody = rawBody,
+                            target = trimmedHost,
+                            viaRelay = true
+                        )
+                    }
+                    return@use MikrotikResult.Error(msg)
+                }
+                val (json, parseError) = parseJsonOrError(rawBody, response.code, RELAY_BATCH_GENERATE_PATH)
+                if (parseError != null || json == null) {
+                    return@use MikrotikResult.Error(parseError ?: "Invalid batch voucher response.")
+                }
+                if (json.has("ok") && !json.optBoolean("ok", true)) {
+                    return@use MikrotikResult.Error(formatRelayJsonError(json, trimmedHost))
+                }
+                val created = parseStringList(
+                    json.optJSONArray("createdCodes")
+                        ?: json.optJSONArray("created")
+                        ?: json.optJSONArray("addedCodes")
+                )
+                val existing = parseStringList(
+                    json.optJSONArray("existingCodes")
+                        ?: json.optJSONArray("existing")
+                        ?: json.optJSONArray("skippedCodes")
+                        ?: json.optJSONArray("skipped")
+                )
+                val failed = parseStringList(
+                    json.optJSONArray("failedCodes") ?: json.optJSONArray("failed")
+                )
+                val allReturned = if (created.isEmpty() && existing.isEmpty() && failed.isEmpty()) {
+                    parseStringList(json.optJSONArray("codes") ?: json.optJSONArray("vouchers")).ifEmpty { cleanCodes }
+                } else {
+                    created
+                }
+                val totalForComment = if (json.has("totalForComment") && !json.isNull("totalForComment")) {
+                    json.optInt("totalForComment", -1).takeIf { it >= 0 }
+                } else null
+                MikrotikResult.Success(
+                    MikrotikBatchVoucherResult(
+                        createdCodes = allReturned,
+                        existingCodes = existing,
+                        failedCodes = failed,
+                        totalForComment = totalForComment,
+                        persistedToServer = json.optBoolean("persistedToTicket", false),
+                        serverStatus = json.optString("status")
+                    )
+                )
+            }
+        } catch (e: IOException) {
+            MikrotikResult.Error(
+                classifyNetworkError(
+                    error = e,
+                    target = trimmedHost,
+                    viaRelay = true
+                )
+            )
+        }
+    }
+
+    private fun parseStringList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val item = arr.opt(i)
+                val str = when (item) {
+                    is JSONObject -> item.optString("code").ifBlank { item.optString("name") }
+                    else -> item?.toString().orEmpty()
+                }.trim()
+                if (str.isNotEmpty()) add(str)
+            }
+        }.distinct()
+    }
+
     private fun buildRelayRequest(url: String, jsonPayload: String): Request {
         return Request.Builder()
             .url(url)
@@ -1248,6 +1435,7 @@ if (parseError != null || json == null) {
         const val DEFAULT_ROUTEROS_API_PORT = 8728
         const val RELAY_TEST_PATH = "/test-connection"
         const val RELAY_CREATE_USER_PATH = "/generate-voucher"
+        const val RELAY_BATCH_GENERATE_PATH = "/api/generate-vouchers-batch"
         const val RELAY_LIST_USERS_PATH = "/api/hotspot/users"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 

@@ -382,9 +382,47 @@ class RelaySyncRepository(
             effectiveOrder
         }
 
-    suspend fun pushOrderApprovalToServer(order: VoucherOrderEntity) = withContext(Dispatchers.IO) {
+    suspend fun pushOrderProgressToServer(
+        order: VoucherOrderEntity,
+        remainingQty: Int
+    ): Boolean = withContext(Dispatchers.IO) {
         val synced = if (order.remoteId.isBlank()) pushOrderToServer(order) else order
-        val targetId = synced.remoteId.ifBlank { return@withContext }
+        val targetId = synced.remoteId.ifBlank { return@withContext false }
+        val summary = buildOrderSummaryFields(synced)
+        val arr = JSONArray()
+        synced.codesList().forEach { arr.put(it) }
+        val voucherDetailsArr = buildVoucherDetailsArray(synced, summary, forApproval = true)
+        val payload = JSONObject()
+            .put("orderId", synced.id)
+            .put("vouchers", arr)
+            .put("voucherDetails", voucherDetailsArr)
+            .put("generatedCodes", synced.generatedCodes)
+            .put("generatedCount", synced.codesList().distinct().size)
+            .put("remainingQty", remainingQty.coerceAtLeast(0))
+            .put("batchItemsJson", synced.batchItemsJson)
+            .put("qty", summary.qty)
+            .put("quantity", summary.qty)
+            .put("amount", summary.amount)
+            .put("totalPrice", summary.amount)
+            .put("unitPrice", summary.unitPrice)
+            .put("promoName", summary.promoName)
+            .put("promoTitle", summary.promoName)
+            .put("profile", summary.profile)
+            .put("mikrotikComment", synced.mikrotikComment)
+            .put("hotspotHeaderName", synced.hotspotHeaderName)
+            .put("status", if (remainingQty > 0) VoucherOrderEntity.STATUS_PROCESSING else synced.status)
+        val encoded = URLEncoder.encode(targetId, "UTF-8")
+        val resp = httpRequest("POST", "/api/tickets/$encoded/progress", payload) ?: return@withContext false
+        if (resp.first !in 200..299) return@withContext false
+        runCatching {
+            val json = JSONObject(resp.second)
+            !json.has("ok") || json.optBoolean("ok", true)
+        }.getOrDefault(true)
+    }
+
+    suspend fun pushOrderApprovalToServer(order: VoucherOrderEntity): Boolean = withContext(Dispatchers.IO) {
+        val synced = if (order.remoteId.isBlank()) pushOrderToServer(order) else order
+        val targetId = synced.remoteId.ifBlank { return@withContext false }
         val summary = buildOrderSummaryFields(synced)
         val arr = JSONArray()
         synced.codesList().forEach { arr.put(it) }
@@ -393,6 +431,8 @@ class RelaySyncRepository(
             .put("vouchers", arr)
             .put("voucherDetails", voucherDetailsArr)
             .put("generatedCodes", synced.generatedCodes)
+            .put("generatedCount", synced.codesList().distinct().size)
+            .put("remainingQty", 0)
             .put("batchItemsJson", synced.batchItemsJson)
             .put("qty", summary.qty)
             .put("quantity", summary.qty)
@@ -408,7 +448,12 @@ class RelaySyncRepository(
             .put("proofUrl", resolveImageUrl(synced.receiptImagePath, baseUrl).orEmpty())
             .put("approvedBy", "admin")
         val encoded = URLEncoder.encode(targetId, "UTF-8")
-        httpRequest("POST", "/api/tickets/$encoded/approve", payload)
+        val resp = httpRequest("POST", "/api/tickets/$encoded/approve", payload) ?: return@withContext false
+        if (resp.first !in 200..299) return@withContext false
+        runCatching {
+            val json = JSONObject(resp.second)
+            !json.has("ok") || json.optBoolean("ok", true)
+        }.getOrDefault(true)
     }
 
     suspend fun pushOrderRejectionToServer(order: VoucherOrderEntity) = withContext(Dispatchers.IO) {
@@ -1599,17 +1644,29 @@ class RelaySyncRepository(
             .ifBlank { obj.optString("paymentProofUrl") }
         val proofPath = resolveImageUrl(rawProofUrl, baseUrl)
         val fallbackBatchItemsJson = extractBatchItemsJson(obj)
+        val fallbackItemsQty = if (fallbackBatchItemsJson.isNotBlank()) {
+            VoucherOrderEntity.decodeLineItems(fallbackBatchItemsJson).sumOf { it.quantity.coerceAtLeast(0) }
+        } else 0
         val voucherDetailsBatchJson = buildBatchItemsJsonFromVoucherDetails(
             details = voucherDetails,
+            requestedTotalQty = quantity,
             fallbackUnitPrice = unitPrice,
             fallbackPromo = promoTitle,
             fallbackProfile = serverProfile,
             commissionPercent = commissionPercent,
             codesFallback = codes
         )
+        val detailsItemsQty = if (voucherDetailsBatchJson.isNotBlank()) {
+            VoucherOrderEntity.decodeLineItems(voucherDetailsBatchJson).sumOf { it.quantity.coerceAtLeast(0) }
+        } else 0
         val batchItemsJson = when {
-            codedDetails.isNotEmpty() && voucherDetailsBatchJson.isNotBlank() -> voucherDetailsBatchJson
-            fallbackBatchItemsJson.isNotBlank() -> fallbackBatchItemsJson
+            // Preserve valid requested quantities from batchItemsJson when voucherDetails lacks codes or under-counts qty
+            fallbackBatchItemsJson.isNotBlank() && fallbackItemsQty >= quantity && codedDetails.size < quantity ->
+                fallbackBatchItemsJson
+            codedDetails.isNotEmpty() && detailsItemsQty >= quantity && voucherDetailsBatchJson.isNotBlank() ->
+                voucherDetailsBatchJson
+            fallbackBatchItemsJson.isNotBlank() && fallbackItemsQty >= detailsItemsQty ->
+                fallbackBatchItemsJson
             voucherDetailsBatchJson.isNotBlank() -> voucherDetailsBatchJson
             else -> ""
         }
@@ -1627,15 +1684,26 @@ class RelaySyncRepository(
         if (match != null) {
             val localCodes = match.codesList()
             val hasPurgedCodes = match.purgedCodesCount > 0
-            val mergedCodes = when {
-                hasPurgedCodes -> match.generatedCodes
-                codes.size >= localCodes.size && codes.isNotEmpty() -> codes.joinToString("\n")
-                else -> match.generatedCodes
+            val mergedCodesList = when {
+                hasPurgedCodes -> localCodes
+                else -> (localCodes + codes).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
             }
+            val mergedCodes = mergedCodesList.joinToString("\n")
+            val targetQty = if (quantity > 0) quantity else match.quantity
+            val incomingBatchQty = if (batchItemsJson.isNotBlank()) {
+                VoucherOrderEntity.decodeLineItems(batchItemsJson).sumOf { it.quantity.coerceAtLeast(0) }
+            } else 0
+            val localBatchQty = if (match.batchItemsJson.isNotBlank()) {
+                VoucherOrderEntity.decodeLineItems(match.batchItemsJson).sumOf { it.quantity.coerceAtLeast(0) }
+            } else 0
             val mergedBatchJson = when {
                 hasPurgedCodes -> match.batchItemsJson
                 match.status == VoucherOrderEntity.STATUS_PROCESSING && match.batchItemsJson.isNotBlank() ->
                     match.batchItemsJson
+                // Never overwrite full requested line-item quantities with a corrupted qty=1 summary from stub voucherDetails
+                match.batchItemsJson.isNotBlank() && localBatchQty >= targetQty && incomingBatchQty < targetQty ->
+                    match.batchItemsJson
+                batchItemsJson.isNotBlank() && incomingBatchQty >= localBatchQty -> batchItemsJson
                 batchItemsJson.isNotBlank() -> batchItemsJson
                 else -> match.batchItemsJson
             }
@@ -1753,7 +1821,8 @@ class RelaySyncRepository(
         val code: String,
         val price: Double,
         val promo: String,
-        val profile: String
+        val profile: String,
+        val qty: Int = 0
     )
 
     private fun buildOrderSummaryFields(order: VoucherOrderEntity): OrderSummaryFields {
@@ -1843,6 +1912,8 @@ class RelaySyncRepository(
                         .put("price", summary.unitPrice)
                         .put("promo", summary.promoName)
                         .put("profile", summary.profile)
+                        .put("qty", summary.qty)
+                        .put("quantity", summary.qty)
                 )
             } else {
                 items.forEach { item ->
@@ -1863,12 +1934,15 @@ class RelaySyncRepository(
                             )
                         }
                     } else {
+                        val safeItemQty = item.quantity.coerceAtLeast(1)
                         arr.put(
                             JSONObject()
                                 .put("code", "")
                                 .put("price", price)
                                 .put("promo", promo)
                                 .put("profile", profile)
+                                .put("qty", safeItemQty)
+                                .put("quantity", safeItemQty)
                         )
                     }
                 }
@@ -1894,13 +1968,15 @@ class RelaySyncRepository(
                 val profile = item.optString("profile")
                     .ifBlank { item.optString("mikrotikProfile") }
                     .trim()
-                add(VoucherDetailDto(code = code, price = price, promo = promo, profile = profile))
+                val itemQty = item.optInt("quantity", item.optInt("qty", 0)).coerceAtLeast(0)
+                add(VoucherDetailDto(code = code, price = price, promo = promo, profile = profile, qty = itemQty))
             }
         }
     }
 
     private fun buildBatchItemsJsonFromVoucherDetails(
         details: List<VoucherDetailDto>,
+        requestedTotalQty: Int,
         fallbackUnitPrice: Double,
         fallbackPromo: String,
         fallbackProfile: String,
@@ -1921,19 +1997,29 @@ class RelaySyncRepository(
         } else {
             details
         }
-        val grouped = LinkedHashMap<Triple<String, Double, String>, MutableList<String>>()
+        val grouped = LinkedHashMap<Triple<String, Double, String>, Pair<MutableList<String>, Int>>()
         ordered.forEach { d ->
             val resolvedPrice = if (d.price > 0.0) d.price else fallbackUnitPrice
             val resolvedPromo = d.promo.takeUnless { it.isBlank() || it.equals("Ticket Promo", ignoreCase = true) }
                 ?: fallbackPromo
             val resolvedProfile = d.profile.ifBlank { fallbackProfile }
             val key = Triple(resolvedPromo, resolvedPrice, resolvedProfile)
-            val list = grouped.getOrPut(key) { mutableListOf() }
-            if (d.code.isNotEmpty()) list.add(d.code)
+            val prev = grouped[key] ?: (mutableListOf<String>() to 0)
+            if (d.code.isNotEmpty()) prev.first.add(d.code)
+            val nextQtySum = prev.second + d.qty.coerceAtLeast(0)
+            grouped[key] = prev.first to nextQtySum
         }
-        val lineItems = grouped.entries.map { (key, groupCodes) ->
+        val groupCount = grouped.size
+        val lineItems = grouped.entries.map { (key, pair) ->
             val (promo, price, profile) = key
-            val qty = if (groupCodes.isNotEmpty()) groupCodes.size else 1
+            val groupCodes = pair.first.distinct()
+            val declaredQty = pair.second
+            val qty = when {
+                declaredQty > 0 -> maxOf(declaredQty, groupCodes.size)
+                groupCount == 1 && requestedTotalQty > 0 -> maxOf(requestedTotalQty, groupCodes.size)
+                groupCodes.isNotEmpty() -> groupCodes.size
+                else -> 1
+            }
             val lineTotal = price * qty
             val discount = lineTotal * (commissionPercent.coerceIn(0.0, 100.0) / 100.0)
             OrderLineItem(
