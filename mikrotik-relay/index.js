@@ -303,6 +303,13 @@ const saveTicketsAtomic = (state) => {
   fs.renameSync(tmpFile, TICKETS_FILE);
 };
 
+const isValidCode = (raw) => {
+  const code = String(raw ?? "").trim();
+  if (!code) return false;
+  const lower = code.toLowerCase();
+  return lower !== "undefined" && lower !== "null" && lower !== "nan";
+};
+
 const normalizeCodeList = (input) => {
   const arr = Array.isArray(input)
     ? input
@@ -310,12 +317,62 @@ const normalizeCodeList = (input) => {
   const seen = new Set();
   const out = [];
   for (const item of arr) {
-    const code = String((item && typeof item === "object") ? (item.code || item.name || "") : (item || "")).trim();
-    if (!code || seen.has(code)) continue;
+    const rawCode = (item && typeof item === "object") ? (item.code ?? item.name ?? "") : (item ?? "");
+    const code = String(rawCode).trim();
+    if (!isValidCode(code) || seen.has(code)) continue;
     seen.add(code);
     out.push(code);
   }
   return out;
+};
+
+const profilesMatch = (expectedProfile, actualProfile) => {
+  const exp = String(expectedProfile || "").trim().toLowerCase();
+  if (!exp) return true;
+  const act = String(actualProfile || "").trim().toLowerCase();
+  return act === exp;
+};
+
+const buildSanitizedDetail = ({ code, raw, fallbackPromo, fallbackProfile, fallbackPrice, prev }) => {
+  const cleanCode = String(code || "").trim();
+  if (!isValidCode(cleanCode)) return null;
+  const resolvedPriceNum = Number(
+    (raw && (raw.price ?? raw.unitPrice)) ??
+    (prev && (prev.price ?? prev.unitPrice)) ??
+    fallbackPrice ??
+    0
+  );
+  const price = Number.isFinite(resolvedPriceNum) && resolvedPriceNum >= 0 ? resolvedPriceNum : 0;
+  const resolvedPromo = String(
+    (raw && (raw.promoTitle || raw.promoName || raw.promo)) ||
+    (prev && (prev.promoTitle || prev.promoName || prev.promo)) ||
+    fallbackPromo ||
+    ""
+  ).trim();
+  const resolvedProfile = String(
+    (raw && (raw.mikrotikProfile || raw.profile)) ||
+    (prev && (prev.mikrotikProfile || prev.profile)) ||
+    fallbackProfile ||
+    ""
+  ).trim();
+  return {
+    ...(prev || {}),
+    code: cleanCode,
+    profile: resolvedProfile,
+    mikrotikProfile: resolvedProfile,
+    promo: resolvedPromo,
+    promoTitle: resolvedPromo,
+    price,
+    used: (prev && prev.used === true) || (raw && raw.used === true) || false,
+    sold: (prev && prev.sold === true) || (raw && raw.sold === true) || false,
+    status: (prev && prev.status) || (raw && raw.status) || "unsold"
+  };
+};
+
+const appendAuditEntry = (ticket, entry) => {
+  const existing = Array.isArray(ticket.auditLog) ? ticket.auditLog : [];
+  const next = [...existing, { ts: Date.now(), ...entry }];
+  ticket.auditLog = next.slice(-25);
 };
 
 const mergeTicketVoucherProgress = ({
@@ -329,6 +386,8 @@ const mergeTicketVoucherProgress = ({
   profile,
   batchItemsJson,
   voucherDetails,
+  statusHint = "",
+  auditEvent = null,
   markApprovedWhenComplete = false
 }) => {
   const state = loadTicketsSafe();
@@ -336,12 +395,14 @@ const mergeTicketVoucherProgress = ({
   const targetId = String(ticketId || "").trim();
   const targetOrderId = orderId ? String(orderId).trim() : "";
   const targetComment = String(comment || "").trim();
+  const baseCommentPrefix = targetComment ? targetComment.replace(/-p\d+-.*$/, "") : "";
 
   const idx = state.list.findIndex((t) => {
     const idStr = String(t.id ?? t._id ?? t.remoteId ?? "").trim();
     if (targetId && idStr === targetId) return true;
     if (targetOrderId && idStr === targetOrderId) return true;
-    if (targetComment && String(t.mikrotikComment || t.comment || "").trim() === targetComment) return true;
+    const savedComment = String(t.mikrotikComment || t.comment || "").trim();
+    if (targetComment && savedComment && (savedComment === targetComment || savedComment === baseCommentPrefix)) return true;
     return false;
   });
   if (idx < 0) return { persisted: false, status: "" };
@@ -351,46 +412,72 @@ const mergeTicketVoucherProgress = ({
   const incomingCodes = normalizeCodeList(newCodes);
   const mergedCodes = normalizeCodeList([...existingCodes, ...incomingCodes]);
 
+  const fallbackPromo = String(promo || ticket.promoTitle || ticket.promoName || "").trim();
+  const fallbackProfile = String(profile || ticket.mikrotikProfile || ticket.profile || "").trim();
+  const fallbackPrice = Number(unitPrice ?? ticket.unitPrice ?? 0) || 0;
+
+  // Sanitize existing voucherDetails — drop any blank/undefined placeholder entries.
   const existingDetails = Array.isArray(ticket.voucherDetails) ? ticket.voucherDetails : [];
   const detailsByCode = new Map();
   for (const d of existingDetails) {
-    if (d && typeof d === "object") {
-      const c = String(d.code || d.name || "").trim();
-      if (c) detailsByCode.set(c, d);
-    }
+    if (!d || typeof d !== "object") continue;
+    const c = String(d.code ?? d.name ?? "").trim();
+    if (!isValidCode(c)) continue;
+    const sanitized = buildSanitizedDetail({
+      code: c,
+      raw: d,
+      fallbackPromo,
+      fallbackProfile,
+      fallbackPrice,
+      prev: detailsByCode.get(c)
+    });
+    if (sanitized) detailsByCode.set(c, sanitized);
   }
+
+  // Merge incoming voucherDetails strictly for valid non-empty codes, guarding against profile overwrite.
   if (Array.isArray(voucherDetails)) {
     for (const d of voucherDetails) {
-      if (d && typeof d === "object") {
-        const c = String(d.code || d.name || "").trim();
-        if (c) {
-          const prev = detailsByCode.get(c) || {};
-          detailsByCode.set(c, {
-            ...prev,
-            code: c,
-            price: Number(d.price ?? d.unitPrice ?? prev.price ?? unitPrice ?? 0) || 0,
-            promo: String(d.promo || d.promoName || d.promoTitle || prev.promo || promo || "").trim(),
-            profile: String(d.profile || d.mikrotikProfile || prev.profile || profile || "").trim(),
-            used: prev.used === true,
-            sold: prev.sold === true,
-            status: prev.status || "unsold"
-          });
-        }
+      if (!d || typeof d !== "object") continue;
+      const c = String(d.code ?? d.name ?? "").trim();
+      if (!isValidCode(c)) continue;
+      const prev = detailsByCode.get(c);
+      const prevProfile = prev ? String(prev.mikrotikProfile || prev.profile || "").trim() : "";
+      const incomingProfile = String(d.mikrotikProfile || d.profile || "").trim();
+      if (prevProfile && incomingProfile && !profilesMatch(prevProfile, incomingProfile)) {
+        // Never overwrite an already-attached voucher with a mismatched profile.
+        appendAuditEntry(ticket, {
+          type: "PROFILE_MISMATCH_IGNORED",
+          code: c,
+          existingProfile: prevProfile,
+          incomingProfile
+        });
+        continue;
       }
+      const sanitized = buildSanitizedDetail({
+        code: c,
+        raw: d,
+        fallbackPromo,
+        fallbackProfile,
+        fallbackPrice,
+        prev
+      });
+      if (sanitized) detailsByCode.set(c, sanitized);
     }
   }
+
+  // Strictly align voucherDetails 1-to-1 with mergedCodes: length === mergedCodes.length, zero emptyCodes.
+  const alignedDetails = [];
   for (const c of mergedCodes) {
-    if (!detailsByCode.has(c)) {
-      detailsByCode.set(c, {
-        code: c,
-        price: Number(unitPrice ?? ticket.unitPrice ?? 0) || 0,
-        promo: String(promo || ticket.promoName || ticket.promoTitle || "").trim(),
-        profile: String(profile || ticket.mikrotikProfile || ticket.profile || "").trim(),
-        used: false,
-        sold: false,
-        status: "unsold"
-      });
-    }
+    const existingDetail = detailsByCode.get(c);
+    const sanitized = existingDetail || buildSanitizedDetail({
+      code: c,
+      raw: null,
+      fallbackPromo,
+      fallbackProfile,
+      fallbackPrice,
+      prev: null
+    });
+    if (sanitized) alignedDetails.push(sanitized);
   }
 
   const reqQty = Math.max(
@@ -399,21 +486,39 @@ const mergeTicketVoucherProgress = ({
     mergedCodes.length
   );
   const remainingQty = Math.max(0, reqQty - mergedCodes.length);
+  const allDetailsValid = alignedDetails.length === mergedCodes.length &&
+    alignedDetails.every((d) => isValidCode(d.code) && Boolean(d.profile) && Boolean(d.mikrotikProfile) && Boolean(d.promoTitle));
+  const readyForApprove = markApprovedWhenComplete &&
+    reqQty > 0 &&
+    mergedCodes.length === reqQty &&
+    alignedDetails.length === reqQty &&
+    allDetailsValid;
+
   const currentStatusUpper = String(ticket.status || "").toUpperCase();
   const alreadyFinal = ["APPROVED", "COMPLETED", "PAID", "REJECTED"].includes(currentStatusUpper);
-  // Never downgrade APPROVED/final or revert PROCESSING back to PENDING on progress/timeout updates.
-  const nextStatus = alreadyFinal
-    ? ticket.status
-    : (markApprovedWhenComplete && reqQty > 0 && mergedCodes.length >= reqQty ? "APPROVED" : "PROCESSING");
+  // Never downgrade APPROVED/final or mark partial/failed chunks as APPROVED.
+  let nextStatus;
+  if (alreadyFinal) {
+    nextStatus = ticket.status;
+  } else if (readyForApprove) {
+    nextStatus = "APPROVED";
+  } else if (statusHint === "PARTIAL" || statusHint === "FAILED") {
+    nextStatus = statusHint;
+  } else {
+    nextStatus = "PROCESSING";
+  }
 
   ticket.vouchers = mergedCodes;
   ticket.generatedCodes = mergedCodes.join("\n");
-  ticket.voucherDetails = Array.from(detailsByCode.values());
+  ticket.voucherDetails = alignedDetails;
   ticket.generatedCount = mergedCodes.length;
   ticket.remainingQty = remainingQty;
-  if (targetComment) ticket.mikrotikComment = targetComment;
+  if (targetComment && !ticket.mikrotikComment) ticket.mikrotikComment = targetComment;
   if (typeof batchItemsJson === "string" && batchItemsJson.trim()) {
     ticket.batchItemsJson = batchItemsJson;
+  }
+  if (auditEvent && typeof auditEvent === "object") {
+    appendAuditEntry(ticket, auditEvent);
   }
   ticket.status = nextStatus;
   if (nextStatus === "APPROVED" && !ticket.approvedAt) {
@@ -446,15 +551,19 @@ const resolveRouterConfig = (b) => {
 };
 
 // Idempotent batch generation endpoint:
-// - Filtered ?comment=<comment> / ?name=<code> queries with =.proplist=.id,name,comment (NEVER dumps all 3,000+ users)
+// - Filtered ?comment=<comment> / ?name=<code> queries with =.proplist=.id,name,comment,profile
+// - Strict profile & comment guard: never attaches mismatched profile or cross-batch code
+// - Pre-finalize verification of actual /ip/hotspot/user profile on the target router
 // - Single persistent RouterOSAPI connection per batch guarded by a per-router mutex
-// - Single retry layer (relay only) with reconnect only on broken socket
-// - Compact atomic tickets.json persistence & per-step timing logs (no passwords/bodies logged)
+// - 25-pcs chunking with 60ms micro-delay inside chunk and 400ms pause between sub-chunks
+// - Compact atomic tickets.json persistence with sanitized voucherDetails & auditLog
 app.post("/api/generate-vouchers-batch", async (req, res) => {
   const startedAt = Date.now();
   const b = req.body || {};
   const cfg = resolveRouterConfig(b);
-  const profile = String(b.profile || b.profileName || "").trim();
+  const profile = String(b.profile || b.mikrotikProfile || b.profileName || "").trim();
+  const promoTitle = String(b.promoTitle || b.promoName || b.promo || "").trim();
+  const unitPrice = Number(b.unitPrice ?? b.price ?? 0) || 0;
   const comment = String(b.comment || b.mikrotikComment || "app-voucher").trim();
   const timeoutSec = Number(b.timeoutSec || b.timeout || BATCH_ROS_TIMEOUT_SEC);
   const limitUptime = parseRosLimitUptime(b.limitUptime ?? b["limit-uptime"] ?? "");
@@ -471,9 +580,19 @@ app.post("/api/generate-vouchers-batch", async (req, res) => {
     return res.status(400).json({ ok: false, error: "Missing host, user, or codes array" });
   }
 
-  const createdCodes = [];
-  const existingCodes = [];
+  const MAX_CHUNK_SIZE = 25;
+  const PER_ADD_MICRO_DELAY_MS = 60;
+  const BETWEEN_CHUNK_DELAY_MS = 400;
+
+  const subChunks = [];
+  for (let i = 0; i < codes.length; i += MAX_CHUNK_SIZE) {
+    subChunks.push(codes.slice(i, i + MAX_CHUNK_SIZE));
+  }
+
+  let createdCodes = [];
+  let existingCodes = [];
   const collidedCodes = [];
+  const mismatchedCodes = [];
   const failedCodes = [];
   let totalForComment = 0;
   let connectMs = 0;
@@ -493,31 +612,47 @@ app.post("/api/generate-vouchers-batch", async (req, res) => {
     const tCheck = Date.now();
     const rows = await conn.write("/ip/hotspot/user/print", [
       `?comment=${comment}`,
-      "=.proplist=.id,name,comment"
+      "=.proplist=.id,name,comment,profile"
     ]);
     checkMs += Date.now() - tCheck;
     const list = Array.isArray(rows) ? rows : [];
-    const nameSet = new Set();
+    const userMap = new Map();
     for (const r of list) {
       const n = String(r.name || "").trim();
-      if (n) nameSet.add(n);
+      if (!isValidCode(n)) continue;
+      userMap.set(n, {
+        comment: String(r.comment || "").trim(),
+        profile: String(r.profile || "").trim()
+      });
     }
-    return nameSet;
+    return userMap;
   };
 
-  const queryOwnerCommentByName = async (conn, code) => {
+  const queryUserByName = async (conn, code) => {
     const tCheck = Date.now();
     const rows = await conn.write("/ip/hotspot/user/print", [
       `?name=${code}`,
-      "=.proplist=.id,name,comment"
+      "=.proplist=.id,name,comment,profile"
     ]);
     checkMs += Date.now() - tCheck;
     const list = Array.isArray(rows) ? rows : [];
     if (list.length === 0) return null;
-    return String(list[0].comment || "").trim();
+    return {
+      comment: String(list[0].comment || "").trim(),
+      profile: String(list[0].profile || "").trim()
+    };
   };
 
-  const persistProgressNow = () => {
+  const buildConfirmedDetails = (confirmed) => confirmed.map((c) => ({
+    code: c,
+    profile,
+    mikrotikProfile: profile,
+    promo: promoTitle,
+    promoTitle,
+    price: unitPrice
+  }));
+
+  const persistProgressNow = (statusHint = "", auditEvent = null) => {
     const tPersist = Date.now();
     const confirmed = normalizeCodeList([...existingCodes, ...createdCodes]);
     const persisted = mergeTicketVoucherProgress({
@@ -525,17 +660,20 @@ app.post("/api/generate-vouchers-batch", async (req, res) => {
       orderId: b.orderId,
       comment,
       newCodes: confirmed,
+      voucherDetails: buildConfirmedDetails(confirmed),
       requestedQty: b.requestedQty,
-      promo: b.promo,
-      unitPrice: b.unitPrice,
+      promo: promoTitle,
+      unitPrice,
       profile,
+      statusHint,
+      auditEvent,
       markApprovedWhenComplete: false
     });
     persistMs += Date.now() - tPersist;
     return persisted;
   };
 
-  // Mark order PROCESSING and attach comment immediately before writing to MikroTik.
+  // Lock ticket in PROCESSING immediately before writing to MikroTik (never fire-and-forget).
   if (b.ticketId || b.orderId) {
     const tPersist = Date.now();
     mergeTicketVoucherProgress({
@@ -544,114 +682,176 @@ app.post("/api/generate-vouchers-batch", async (req, res) => {
       comment,
       newCodes: [],
       requestedQty: b.requestedQty,
-      promo: b.promo,
-      unitPrice: b.unitPrice,
+      promo: promoTitle,
+      unitPrice,
       profile,
+      auditEvent: {
+        type: "BATCH_STARTED",
+        comment,
+        profile,
+        requested: codes.length
+      },
       markApprovedWhenComplete: false
     });
     persistMs += Date.now() - tPersist;
   }
 
-  let pending = [...codes];
+  let unresolvedCount = 0;
 
   await withRouterLock(cfg.host, cfg.port, async () => {
     let conn = null;
-    let existingForComment = new Set();
+    let existingForComment = new Map();
     const maxAttempts = 3; // 1 initial + up to 2 retries on broken socket (single retry layer)
 
     try {
-      for (let attempt = 0; attempt < maxAttempts && pending.length > 0; attempt++) {
-        if (attempt > 0) {
-          retriesUsed++;
-          await sleepMs(1000 * attempt);
-        }
-        try {
-          if (!conn) {
-            const tConn = Date.now();
-            conn = await connRouter({
-              host: cfg.host,
-              port: cfg.port,
-              user: cfg.user,
-              password: cfg.password,
-              timeout: timeoutSec
-            });
-            connectMs += Date.now() - tConn;
-            existingForComment = await queryExistingForComment(conn);
-            totalForComment = existingForComment.size;
+      for (let chunkIdx = 0; chunkIdx < subChunks.length; chunkIdx++) {
+        let pending = [...subChunks[chunkIdx]];
+
+        for (let attempt = 0; attempt < maxAttempts && pending.length > 0; attempt++) {
+          if (attempt > 0) {
+            retriesUsed++;
+            await sleepMs(1000 * attempt);
           }
-
-          const tAddStart = Date.now();
-          const nextPending = [];
-          let socketBroken = false;
-
-          for (let i = 0; i < pending.length; i++) {
-            const code = pending[i];
-            if (existingForComment.has(code)) {
-              if (!existingCodes.includes(code) && !createdCodes.includes(code)) {
-                existingCodes.push(code);
-              }
-              continue;
-            }
-            if (socketBroken) {
-              nextPending.push(code);
-              continue;
-            }
-            const params = [
-              `=server=${cfg.server}`,
-              `=name=${code}`,
-              `=password=${code}`,
-              `=comment=${comment}`
-            ];
-            if (profile) params.push(`=profile=${profile}`);
-            if (fallbackLimit) params.push(`=limit-uptime=${fallbackLimit}`);
-            try {
-              await conn.write("/ip/hotspot/user/add", params);
-              createdCodes.push(code);
-              existingForComment.add(code);
+          try {
+            if (!conn) {
+              const tConn = Date.now();
+              conn = await connRouter({
+                host: cfg.host,
+                port: cfg.port,
+                user: cfg.user,
+                password: cfg.password,
+                timeout: timeoutSec
+              });
+              connectMs += Date.now() - tConn;
+              existingForComment = await queryExistingForComment(conn);
               totalForComment = existingForComment.size;
-            } catch (addErr) {
-              const addMsg = String((addErr && addErr.message) || addErr || "").toLowerCase();
-              if (addMsg.includes("already have user") || addMsg.includes("already exists")) {
-                let ownerComment = null;
-                try {
-                  ownerComment = await queryOwnerCommentByName(conn, code);
-                } catch (lookupErr) {
-                  if (isTransient(lookupErr)) {
-                    lastError = lookupErr;
-                    nextPending.push(code);
-                    socketBroken = true;
-                    continue;
+            }
+
+            const tAddStart = Date.now();
+            const nextPending = [];
+            let socketBroken = false;
+
+            for (let i = 0; i < pending.length; i++) {
+              const code = pending[i];
+              const existingMeta = existingForComment.get(code);
+              if (existingMeta) {
+                if (profilesMatch(profile, existingMeta.profile)) {
+                  if (!existingCodes.includes(code) && !createdCodes.includes(code)) {
+                    existingCodes.push(code);
                   }
-                }
-                if (ownerComment !== null && ownerComment.toLowerCase() === comment.toLowerCase()) {
-                  if (!existingCodes.includes(code) && !createdCodes.includes(code)) existingCodes.push(code);
-                  existingForComment.add(code);
-                  totalForComment = existingForComment.size;
                 } else {
-                  collidedCodes.push(code);
+                  if (!mismatchedCodes.includes(code)) mismatchedCodes.push(code);
                 }
-              } else if (isTransient(addErr)) {
-                lastError = addErr;
+                continue;
+              }
+              if (socketBroken) {
                 nextPending.push(code);
-                socketBroken = true;
-              } else {
-                lastError = addErr;
-                failedCodes.push(code);
+                continue;
+              }
+              const params = [
+                `=server=${cfg.server}`,
+                `=name=${code}`,
+                `=password=${code}`,
+                `=comment=${comment}`
+              ];
+              if (profile) params.push(`=profile=${profile}`);
+              if (fallbackLimit) params.push(`=limit-uptime=${fallbackLimit}`);
+              try {
+                await conn.write("/ip/hotspot/user/add", params);
+                createdCodes.push(code);
+                existingForComment.set(code, { comment, profile });
+                totalForComment = existingForComment.size;
+                if (i < pending.length - 1) {
+                  await sleepMs(PER_ADD_MICRO_DELAY_MS);
+                }
+              } catch (addErr) {
+                const addMsg = String((addErr && addErr.message) || addErr || "").toLowerCase();
+                if (addMsg.includes("already have user") || addMsg.includes("already exists")) {
+                  let ownerMeta = null;
+                  try {
+                    ownerMeta = await queryUserByName(conn, code);
+                  } catch (lookupErr) {
+                    if (isTransient(lookupErr)) {
+                      lastError = lookupErr;
+                      nextPending.push(code);
+                      socketBroken = true;
+                      continue;
+                    }
+                  }
+                  if (ownerMeta && ownerMeta.comment.toLowerCase() === comment.toLowerCase()) {
+                    if (profilesMatch(profile, ownerMeta.profile)) {
+                      if (!existingCodes.includes(code) && !createdCodes.includes(code)) existingCodes.push(code);
+                      existingForComment.set(code, ownerMeta);
+                      totalForComment = existingForComment.size;
+                    } else {
+                      if (!mismatchedCodes.includes(code)) mismatchedCodes.push(code);
+                    }
+                  } else {
+                    if (!collidedCodes.includes(code)) collidedCodes.push(code);
+                  }
+                } else if (isTransient(addErr)) {
+                  lastError = addErr;
+                  nextPending.push(code);
+                  socketBroken = true;
+                } else {
+                  lastError = addErr;
+                  if (!failedCodes.includes(code)) failedCodes.push(code);
+                }
               }
             }
-          }
-          addLoopMs += Date.now() - tAddStart;
+            addLoopMs += Date.now() - tAddStart;
 
-          pending = nextPending;
-          if (socketBroken) {
+            pending = nextPending;
+            if (socketBroken) {
+              await closeQuietly(conn);
+              conn = null;
+            }
+          } catch (connErr) {
+            await closeQuietly(conn);
+            conn = null;
+            lastError = connErr;
+            if (!isTransient(connErr)) break;
+          }
+        }
+
+        if (pending.length > 0) {
+          unresolvedCount += pending.length;
+          for (const code of pending) {
+            if (!failedCodes.includes(code) && !collidedCodes.includes(code) && !mismatchedCodes.includes(code)) {
+              failedCodes.push(code);
+            }
+          }
+        }
+
+        // Persist confirmed progress after every 25-pc sub-chunk.
+        if (chunkIdx < subChunks.length - 1) {
+          persistProgressNow(pending.length > 0 ? "PARTIAL" : "PROCESSING");
+          await sleepMs(BETWEEN_CHUNK_DELAY_MS);
+        }
+      }
+
+      // Pre-finalize verification: confirm actual /ip/hotspot/user profile on the target router for this batch.
+      if (conn && (createdCodes.length > 0 || existingCodes.length > 0)) {
+        try {
+          const verifiedMap = await queryExistingForComment(conn);
+          totalForComment = verifiedMap.size;
+          const keepValid = (list) => list.filter((code) => {
+            const meta = verifiedMap.get(code);
+            if (!meta || !profilesMatch(profile, meta.profile)) {
+              if (!mismatchedCodes.includes(code)) mismatchedCodes.push(code);
+              return false;
+            }
+            return true;
+          });
+          createdCodes = keepValid(createdCodes);
+          existingCodes = keepValid(existingCodes);
+        } catch (verifyErr) {
+          lastError = verifyErr;
+          if (isTransient(verifyErr)) {
+            // Do not blindly mark unverified codes as approved if verification socket dropped.
             await closeQuietly(conn);
             conn = null;
           }
-        } catch (connErr) {
-          await closeQuietly(conn);
-          conn = null;
-          lastError = connErr;
-          if (!isTransient(connErr)) break;
         }
       }
     } finally {
@@ -659,23 +859,41 @@ app.post("/api/generate-vouchers-batch", async (req, res) => {
     }
   });
 
-  if (pending.length > 0) {
-    for (const code of pending) {
-      if (!failedCodes.includes(code) && !collidedCodes.includes(code)) failedCodes.push(code);
-    }
-  }
+  const hasIssues = failedCodes.length > 0 || collidedCodes.length > 0 || mismatchedCodes.length > 0;
+  const statusHint = unresolvedCount > 0 || failedCodes.length > 0 ? "PARTIAL" : "PROCESSING";
+  const auditEvent = hasIssues
+    ? {
+        type: "BATCH_PARTIAL_OR_GUARDED",
+        comment,
+        profile,
+        created: createdCodes.length,
+        existing: existingCodes.length,
+        collided: collidedCodes.length,
+        mismatched: mismatchedCodes.length,
+        failed: failedCodes.length,
+        error: lastError ? String(lastError.message || lastError).slice(0, 160) : ""
+      }
+    : {
+        type: "BATCH_CONFIRMED",
+        comment,
+        profile,
+        created: createdCodes.length,
+        existing: existingCodes.length
+      };
 
-  const persisted = persistProgressNow();
+  const persisted = persistProgressNow(statusHint, auditEvent);
   const totalMs = Date.now() - startedAt;
 
   console.log("BATCH_TIMING", JSON.stringify({
     ticketId: b.ticketId || "",
     orderId: b.orderId || 0,
     comment,
+    profile,
     requested: codes.length,
     created: createdCodes.length,
     existing: existingCodes.length,
     collided: collidedCodes.length,
+    mismatched: mismatchedCodes.length,
     failed: failedCodes.length,
     retriesUsed,
     connectMs,
@@ -685,13 +903,14 @@ app.post("/api/generate-vouchers-batch", async (req, res) => {
     totalMs
   }));
 
-  if (failedCodes.length > 0 && pending.length > 0) {
+  if (failedCodes.length > 0 && unresolvedCount > 0) {
     return res.status(502).json({
       ok: false,
       error: (lastError && lastError.message) || "Router batch error",
       createdCodes,
       existingCodes,
       collidedCodes,
+      mismatchedCodes,
       failedCodes,
       totalForComment,
       persistedToTicket: persisted.persisted,
@@ -701,10 +920,11 @@ app.post("/api/generate-vouchers-batch", async (req, res) => {
   }
 
   return res.json({
-    ok: failedCodes.length === 0,
+    ok: !hasIssues,
     createdCodes,
     existingCodes,
     collidedCodes,
+    mismatchedCodes,
     failedCodes,
     totalForComment,
     persistedToTicket: persisted.persisted,
@@ -723,17 +943,19 @@ app.post("/api/tickets/:id/progress", (req, res) => {
   const incomingDetails = (b.deltaVoucherDetails !== undefined)
     ? b.deltaVoucherDetails
     : b.voucherDetails;
+  const statusHint = String(b.status || "").toUpperCase();
   const persisted = mergeTicketVoucherProgress({
     ticketId: req.params.id,
     orderId: b.orderId,
     comment: b.mikrotikComment || b.comment,
     newCodes: incomingCodes,
     requestedQty: b.qty || b.quantity || b.requestedQty,
-    promo: b.promoName || b.promoTitle || b.promo,
+    promo: b.promoTitle || b.promoName || b.promo,
     unitPrice: b.unitPrice,
-    profile: b.profile || b.mikrotikProfile,
+    profile: b.mikrotikProfile || b.profile,
     batchItemsJson: b.batchItemsJson,
     voucherDetails: incomingDetails,
+    statusHint: (statusHint === "PARTIAL" || statusHint === "FAILED") ? statusHint : "",
     markApprovedWhenComplete: false
   });
   const persistMs = Date.now() - startedAt;
@@ -746,6 +968,7 @@ app.post("/api/tickets/:id/progress", (req, res) => {
     deltaCount: normalizeCodeList(incomingCodes).length,
     generatedCount: persisted.ticket.generatedCount || 0,
     remainingQty: persisted.ticket.remainingQty || 0,
+    emptyCodes: (persisted.ticket.voucherDetails || []).filter((d) => !d || !isValidCode(d.code)).length,
     status: persisted.status,
     persistMs
   }));

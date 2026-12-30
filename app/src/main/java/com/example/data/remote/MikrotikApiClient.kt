@@ -46,13 +46,16 @@ data class MikrotikBatchVoucherResult(
     val createdCodes: List<String> = emptyList(),
     val existingCodes: List<String> = emptyList(),
     val collidedCodes: List<String> = emptyList(),
+    val mismatchedCodes: List<String> = emptyList(),
     val failedCodes: List<String> = emptyList(),
     val totalForComment: Int? = null,
     val persistedToServer: Boolean = false,
     val serverStatus: String = ""
 ) {
     val confirmedCodes: List<String>
-        get() = (existingCodes + createdCodes).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        get() = (existingCodes + createdCodes).map { it.trim() }.filter {
+            it.isNotEmpty() && !it.equals("undefined", ignoreCase = true) && !it.equals("null", ignoreCase = true)
+        }.distinct()
 }
 
 data class RelayResellerProfile(
@@ -1016,6 +1019,7 @@ if (parseError != null || json == null) {
             put("password", password)
             put("server", server.ifBlank { "all" })
             put("profile", profile)
+            put("mikrotikProfile", profile)
             put("comment", comment)
             put("codes", codesArr)
             put("quantity", cleanCodes.size)
@@ -1026,7 +1030,10 @@ if (parseError != null || json == null) {
             if (ticketId.isNotBlank()) put("ticketId", ticketId)
             if (orderId > 0L) put("orderId", orderId)
             if (effectiveLimit.isNotEmpty()) put("limitUptime", effectiveLimit)
-            if (promoTitle.isNotBlank()) put("promo", promoTitle)
+            if (promoTitle.isNotBlank()) {
+                put("promo", promoTitle)
+                put("promoTitle", promoTitle)
+            }
             if (unitPrice > 0.0) put("unitPrice", unitPrice)
         }.toString()
 
@@ -1060,7 +1067,12 @@ if (parseError != null || json == null) {
                 if (parseError != null || json == null) {
                     return@use MikrotikResult.Error(parseError ?: "Invalid batch voucher response.")
                 }
-                if (json.has("ok") && !json.optBoolean("ok", true)) {
+                val hasStructuredLists = json.has("createdCodes") ||
+                    json.has("existingCodes") ||
+                    json.has("collidedCodes") ||
+                    json.has("mismatchedCodes") ||
+                    json.has("failedCodes")
+                if (json.has("ok") && !json.optBoolean("ok", true) && !hasStructuredLists) {
                     return@use MikrotikResult.Error(formatRelayJsonError(json, trimmedHost))
                 }
                 val created = parseStringList(
@@ -1077,10 +1089,13 @@ if (parseError != null || json == null) {
                 val collided = parseStringList(
                     json.optJSONArray("collidedCodes") ?: json.optJSONArray("collided")
                 )
+                val mismatched = parseStringList(
+                    json.optJSONArray("mismatchedCodes") ?: json.optJSONArray("mismatched")
+                )
                 val failed = parseStringList(
                     json.optJSONArray("failedCodes") ?: json.optJSONArray("failed")
                 )
-                val allReturned = if (created.isEmpty() && existing.isEmpty() && collided.isEmpty() && failed.isEmpty()) {
+                val allReturned = if (created.isEmpty() && existing.isEmpty() && collided.isEmpty() && mismatched.isEmpty() && failed.isEmpty()) {
                     parseStringList(json.optJSONArray("codes") ?: json.optJSONArray("vouchers")).ifEmpty { cleanCodes }
                 } else {
                     created
@@ -1093,6 +1108,7 @@ if (parseError != null || json == null) {
                         createdCodes = allReturned,
                         existingCodes = existing,
                         collidedCodes = collided,
+                        mismatchedCodes = mismatched,
                         failedCodes = failed,
                         totalForComment = totalForComment,
                         persistedToServer = json.optBoolean("persistedToTicket", false),

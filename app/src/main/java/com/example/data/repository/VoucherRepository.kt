@@ -1719,9 +1719,10 @@ private fun syncBarangayToRelay(
                 shouldEncodeBatch = order.batchItemsJson.isNotBlank() || rawItems.size > 1
                 trackedItems = rawItems.map { item ->
                     item.copy(
+                        mikrotikProfile = item.mikrotikProfile.trim().ifBlank { "default" },
                         generatedCodes = item.generatedCodes
                             .map { it.trim() }
-                            .filter { it.isNotEmpty() }
+                            .filter(::isValidVoucherCode)
                             .distinct()
                     )
                 }.toMutableList()
@@ -1747,7 +1748,10 @@ private fun syncBarangayToRelay(
                             lineTotal = order.totalPrice,
                             discountAmount = order.discountAmount,
                             netAmountToPay = order.netAmountToPay,
-                            generatedCodes = order.codesList().distinct()
+                            generatedCodes = order.codesList()
+                                .map { it.trim() }
+                                .filter(::isValidVoucherCode)
+                                .distinct()
                         )
                     )
                 } else {
@@ -1780,30 +1784,33 @@ private fun syncBarangayToRelay(
                     }
                 }
 
-                // Collect existing codes from line items AND flat order.generatedCodes, attaching any unassigned codes
+                // Collect already-assigned valid codes; only attach unassigned flat codes for single-promo orders
+                // so multi-promo items are strictly matched by their isolated comment and profile during router recovery.
+                val isMultiPromo = trackedItems.size > 1
                 val globalCodesSet = linkedSetOf<String>()
                 trackedItems.forEach { globalCodesSet.addAll(it.generatedCodes) }
-                order.codesList().forEach { code ->
-                    val clean = code.trim()
-                    if (clean.isNotEmpty()) globalCodesSet.add(clean)
-                }
                 val assignedCodes = trackedItems.flatMap { it.generatedCodes }.toMutableSet()
-                val unassignedExisting = globalCodesSet.filter { it !in assignedCodes }
-                for (code in unassignedExisting) {
-                    val slotIdx = trackedItems.indexOfFirst { it.generatedCodes.size < it.quantity }
-                    if (slotIdx >= 0) {
-                        val slot = trackedItems[slotIdx]
-                        trackedItems[slotIdx] = slot.copy(generatedCodes = (slot.generatedCodes + code).distinct())
-                        assignedCodes.add(code)
+                val flatOrderCodes = order.codesList().map { it.trim() }.filter(::isValidVoucherCode).distinct()
+                if (!isMultiPromo && trackedItems.size == 1) {
+                    val slot = trackedItems[0]
+                    val unassignedExisting = flatOrderCodes.filter { it !in assignedCodes }
+                    val openSlots = (slot.quantity - slot.generatedCodes.size).coerceAtLeast(0)
+                    if (unassignedExisting.isNotEmpty() && openSlots > 0) {
+                        val toAttach = unassignedExisting.take(openSlots)
+                        trackedItems[0] = slot.copy(generatedCodes = (slot.generatedCodes + toAttach).distinct())
+                        toAttach.forEach {
+                            assignedCodes.add(it)
+                            globalCodesSet.add(it)
+                        }
                     }
                 }
                 trackedAllCodes = globalCodesSet.toMutableList()
 
-                // Persist PROCESSING + comment immediately on the server so HTTP timeouts never reset this order to PENDING or 0.
+                // Persist PROCESSING + base comment immediately on the server so HTTP timeouts never reset to PENDING or 0.
                 val initialProcessingOrder = order.copy(
                     status = VoucherOrderEntity.STATUS_PROCESSING,
                     generatedCodes = trackedAllCodes.joinToString("\n"),
-                    batchItemsJson = if (shouldEncodeBatch || trackedItems.size > 1) {
+                    batchItemsJson = if (shouldEncodeBatch || isMultiPromo) {
                         VoucherOrderEntity.encodeLineItems(trackedItems)
                     } else "",
                     mikrotikComment = mikhmonComment,
@@ -1818,171 +1825,194 @@ private fun syncBarangayToRelay(
                     )
                 }
 
-                // Filtered idempotent router guard: query ONLY ?comment=<mikhmonComment> (never dump all 3,000+ users).
-                val existingRouterUsers = mikrotikClient.fetchHotspotUsersWithMode(
-                    routerHostPort = targetHost,
-                    username = targetUser,
-                    password = targetPass,
-                    apiMode = targetMode,
-                    commentFilter = mikhmonComment,
-                    proplist = ".id,name,comment,profile"
-                )
                 val excludedCodes = globalCodesSet.toMutableSet()
-                val newlyAttachedCodes = mutableListOf<String>()
-                when (existingRouterUsers) {
-                    is MikrotikResult.Success -> {
-                        val orderCommentPrefix = "vc-${order.id}-"
-                        val matchingCommentUsers = existingRouterUsers.data.filter { u ->
-                            val cleanName = u.name.trim()
-                            if (cleanName.isEmpty()) return@filter false
-                            excludedCodes.add(cleanName)
-                            val c = u.comment.trim()
-                            c.isNotEmpty() && (
-                                c.equals(mikhmonComment, ignoreCase = true) ||
-                                    c.startsWith(orderCommentPrefix, ignoreCase = true)
-                                )
-                        }
-                        for (routerUser in matchingCommentUsers) {
-                            val code = routerUser.name.trim()
-                            if (code.isEmpty() || code in globalCodesSet) continue
-                            val profileMatchIdx = trackedItems.indexOfFirst {
-                                it.generatedCodes.size < it.quantity &&
-                                    it.mikrotikProfile.equals(routerUser.profile.trim(), ignoreCase = true)
-                            }
-                            val fallbackIdx = if (profileMatchIdx >= 0) {
-                                profileMatchIdx
-                            } else {
-                                trackedItems.indexOfFirst { it.generatedCodes.size < it.quantity }
-                            }
-                            if (fallbackIdx >= 0) {
-                                val slot = trackedItems[fallbackIdx]
-                                trackedItems[fallbackIdx] = slot.copy(
-                                    generatedCodes = (slot.generatedCodes + code).distinct()
-                                )
-                                globalCodesSet.add(code)
-                                newlyAttachedCodes.add(code)
-                            }
-                        }
-                        trackedAllCodes = globalCodesSet.toMutableList()
-                        if (newlyAttachedCodes.isNotEmpty()) {
-                            persistGenerationProgress(
-                                orderId = order.id,
-                                codesList = trackedAllCodes,
-                                items = trackedItems,
-                                shouldEncodeBatch = shouldEncodeBatch,
-                                releaseToPending = false
-                            )
-                            val progressOrder = order.copy(
-                                status = VoucherOrderEntity.STATUS_PROCESSING,
-                                generatedCodes = trackedAllCodes.joinToString("\n"),
-                                batchItemsJson = if (shouldEncodeBatch || trackedItems.size > 1) {
-                                    VoucherOrderEntity.encodeLineItems(trackedItems)
-                                } else "",
-                                mikrotikComment = mikhmonComment,
-                                hotspotHeaderName = headerSnapshot
-                            )
-                            val remainingAfterAttach = (totalRequested - trackedAllCodes.size).coerceAtLeast(0)
-                            runCatching {
-                                relaySync.pushOrderProgressToServer(
-                                    order = progressOrder,
-                                    remainingQty = remainingAfterAttach,
-                                    deltaCodes = newlyAttachedCodes,
-                                    statusOverride = VoucherOrderEntity.STATUS_PROCESSING
-                                )
-                            }
-                        }
-                    }
-                    is MikrotikResult.Error -> {
-                        // Safe guard: do not risk duplicating users on MikroTik if router cannot be checked.
-                        // Local lock releases so Admin can tap Retry Remaining; server stays PROCESSING with saved progress.
-                        persistGenerationProgress(order.id, trackedAllCodes, trackedItems, shouldEncodeBatch, releaseToPending = true)
-                        lockedInDb = false
-                        if (barangay != null) {
-                            barangayDao.updateConnectionStatus(
-                                barangayId = barangay.id,
-                                status = BarangayEntity.STATUS_OFFLINE,
-                                message = existingRouterUsers.message,
-                                testedAt = System.currentTimeMillis()
-                            )
-                        }
-                        val savedCount = trackedAllCodes.size
-                        val leftCount = (totalRequested - savedCount).coerceAtLeast(0)
-                        return@withContext AuthResult.Error(
-                            "Could not check existing MikroTik users before generating: ${existingRouterUsers.message} Saved $savedCount/$totalRequested — $leftCount remaining."
-                        )
-                    }
-                }
 
-                // Generate ONLY missing remainingQty strictly via POST /api/generate-vouchers-batch in chunks of 25
+                // Generate and verify each promo group separately with isolated comment and strict profile guard.
                 for (itemIndex in trackedItems.indices) {
                     val item = trackedItems[itemIndex]
-                    val existingForItem = item.generatedCodes.toMutableList()
-                    val remainingForItem = (item.quantity - existingForItem.size).coerceAtLeast(0)
-                    if (remainingForItem == 0) continue
+                    val expectedProfile = item.mikrotikProfile.trim().ifBlank { "default" }
+                    val groupComment = formatPromoGroupComment(
+                        baseComment = mikhmonComment,
+                        itemIndex = itemIndex,
+                        profile = expectedProfile,
+                        isMultiPromo = isMultiPromo
+                    )
+                    val existingForItem = item.generatedCodes
+                        .map { it.trim() }
+                        .filter(::isValidVoucherCode)
+                        .distinct()
+                        .toMutableList()
+
+                    // Isolated filtered router guard: query ONLY ?comment=<groupComment> with profile property.
+                    val existingRouterUsers = mikrotikClient.fetchHotspotUsersWithMode(
+                        routerHostPort = targetHost,
+                        username = targetUser,
+                        password = targetPass,
+                        apiMode = targetMode,
+                        commentFilter = groupComment,
+                        proplist = ".id,name,comment,profile"
+                    )
+                    when (existingRouterUsers) {
+                        is MikrotikResult.Success -> {
+                            val orderCommentPrefix = "vc-${order.id}-"
+                            val newlyAttachedForGroup = mutableListOf<String>()
+                            for (routerUser in existingRouterUsers.data) {
+                                val code = routerUser.name.trim()
+                                if (!isValidVoucherCode(code)) continue
+                                excludedCodes.add(code)
+                                if (code in globalCodesSet || existingForItem.size >= item.quantity) continue
+                                val userComment = routerUser.comment.trim()
+                                val commentMatches = if (isMultiPromo) {
+                                    userComment.equals(groupComment, ignoreCase = true)
+                                } else {
+                                    userComment.equals(groupComment, ignoreCase = true) ||
+                                        userComment.startsWith(orderCommentPrefix, ignoreCase = true)
+                                }
+                                // Strict profile guard: never attach a mismatched-profile router user to this promo slot.
+                                val profileMatches = routerUser.profile.trim().equals(expectedProfile, ignoreCase = true)
+                                if (commentMatches && profileMatches) {
+                                    existingForItem.add(code)
+                                    globalCodesSet.add(code)
+                                    newlyAttachedForGroup.add(code)
+                                }
+                            }
+                            if (newlyAttachedForGroup.isNotEmpty()) {
+                                trackedItems[itemIndex] = item.copy(generatedCodes = existingForItem.toList())
+                                trackedAllCodes = globalCodesSet.toMutableList()
+                                persistGenerationProgress(
+                                    orderId = order.id,
+                                    codesList = trackedAllCodes,
+                                    items = trackedItems,
+                                    shouldEncodeBatch = shouldEncodeBatch,
+                                    releaseToPending = false
+                                )
+                                val progressOrder = order.copy(
+                                    status = VoucherOrderEntity.STATUS_PROCESSING,
+                                    generatedCodes = trackedAllCodes.joinToString("\n"),
+                                    batchItemsJson = if (shouldEncodeBatch || isMultiPromo) {
+                                        VoucherOrderEntity.encodeLineItems(trackedItems)
+                                    } else "",
+                                    mikrotikComment = mikhmonComment,
+                                    hotspotHeaderName = headerSnapshot
+                                )
+                                val remainingAfterAttach = (totalRequested - trackedAllCodes.size).coerceAtLeast(0)
+                                runCatching {
+                                    relaySync.pushOrderProgressToServer(
+                                        order = progressOrder,
+                                        remainingQty = remainingAfterAttach,
+                                        deltaCodes = newlyAttachedForGroup,
+                                        statusOverride = VoucherOrderEntity.STATUS_PROCESSING
+                                    )
+                                }
+                            }
+                        }
+                        is MikrotikResult.Error -> {
+                            persistGenerationProgress(order.id, trackedAllCodes, trackedItems, shouldEncodeBatch, releaseToPending = true)
+                            lockedInDb = false
+                            if (barangay != null) {
+                                barangayDao.updateConnectionStatus(
+                                    barangayId = barangay.id,
+                                    status = BarangayEntity.STATUS_OFFLINE,
+                                    message = existingRouterUsers.message,
+                                    testedAt = System.currentTimeMillis()
+                                )
+                            }
+                            val savedCount = trackedAllCodes.size
+                            val leftCount = (totalRequested - savedCount).coerceAtLeast(0)
+                            return@withContext AuthResult.Error(
+                                "Could not check existing MikroTik users for ${item.promoTitle} ($expectedProfile): ${existingRouterUsers.message} Saved $savedCount/$totalRequested — $leftCount remaining."
+                            )
+                        }
+                    }
+
+                    var remainingForItem = (item.quantity - existingForItem.size).coerceAtLeast(0)
+                    if (remainingForItem == 0) {
+                        trackedItems[itemIndex] = item.copy(generatedCodes = existingForItem.toList())
+                        continue
+                    }
 
                     val (resolvedServer, resolvedLimit) = resolveVoucherConfig(
-                        profile = item.mikrotikProfile,
+                        profile = expectedProfile,
                         editedTimeLimit = null,
                         hotspotServer = server
                     )
 
-                    val newCodesForItem = generateUniqueVoucherCodes(
-                        quantity = remainingForItem,
-                        codeLength = codeLength,
-                        charsetType = codeCharset,
-                        excludedCodes = excludedCodes
-                    )?.toList() ?: run {
-                        persistGenerationProgress(order.id, trackedAllCodes, trackedItems, shouldEncodeBatch, releaseToPending = true)
-                        lockedInDb = false
-                        return@withContext AuthResult.Error(
-                            "Could not generate $remainingForItem remaining unique codes for ${item.promoTitle} (length $codeLength). ${trackedAllCodes.size}/$totalRequested saved."
-                        )
-                    }
+                    var regenRound = 0
+                    while (remainingForItem > 0 && regenRound <= MAX_COLLISION_REGEN_ROUNDS) {
+                        val newCodesForItem = generateUniqueVoucherCodes(
+                            quantity = remainingForItem,
+                            codeLength = codeLength,
+                            charsetType = codeCharset,
+                            excludedCodes = excludedCodes
+                        )?.toList() ?: run {
+                            persistGenerationProgress(order.id, trackedAllCodes, trackedItems, shouldEncodeBatch, releaseToPending = true)
+                            lockedInDb = false
+                            return@withContext AuthResult.Error(
+                                "Could not generate $remainingForItem remaining unique codes for ${item.promoTitle} (length $codeLength). ${trackedAllCodes.size}/$totalRequested saved."
+                            )
+                        }
 
-                    val chunks = newCodesForItem.chunked(GENERATION_CHUNK_SIZE)
-                    for ((chunkIndex, chunk) in chunks.withIndex()) {
-                        // Single retry layer lives on the relay; Android sends one request per chunk to avoid 3x3 retry storms.
-                        val finalOutcome = mikrotikClient.generateVouchersBatchWithMode(
-                            routerHostPort = targetHost,
-                            username = targetUser,
-                            password = targetPass,
-                            server = resolvedServer,
-                            profile = item.mikrotikProfile,
-                            codes = chunk,
-                            comment = mikhmonComment,
-                            apiMode = targetMode,
-                            ticketId = order.remoteId,
-                            orderId = order.id,
-                            requestedQty = totalRequested,
-                            limitUptime = resolvedLimit.orEmpty(),
-                            promoTitle = item.promoTitle,
-                            unitPrice = item.unitPrice
-                        )
+                        val chunks = newCodesForItem.chunked(GENERATION_CHUNK_SIZE)
+                        var roundCollisionsOrMismatches = 0
+                        var roundHadFailure = false
+                        var roundFailedMessage = ""
 
-                        when (finalOutcome) {
-                            is MikrotikResult.Success -> {
-                                val confirmedDelta = mutableListOf<String>()
-                                finalOutcome.data.confirmedCodes.forEach { code ->
-                                    if (code !in existingForItem) existingForItem.add(code)
-                                    if (globalCodesSet.add(code)) confirmedDelta.add(code)
-                                    excludedCodes.add(code)
-                                }
-                                finalOutcome.data.collidedCodes.forEach { excludedCodes.add(it) }
-                                trackedAllCodes = globalCodesSet.toMutableList()
-                                trackedItems[itemIndex] = item.copy(generatedCodes = existingForItem.toList())
+                        for ((chunkIndex, chunk) in chunks.withIndex()) {
+                            // Single socket-retry layer lives on the relay; Android sends one request per 25-pc chunk.
+                            val finalOutcome = mikrotikClient.generateVouchersBatchWithMode(
+                                routerHostPort = targetHost,
+                                username = targetUser,
+                                password = targetPass,
+                                server = resolvedServer,
+                                profile = expectedProfile,
+                                codes = chunk,
+                                comment = groupComment,
+                                apiMode = targetMode,
+                                ticketId = order.remoteId,
+                                orderId = order.id,
+                                requestedQty = totalRequested,
+                                limitUptime = resolvedLimit.orEmpty(),
+                                promoTitle = item.promoTitle,
+                                unitPrice = item.unitPrice
+                            )
 
-                                val hasUnresolved = finalOutcome.data.failedCodes.isNotEmpty() ||
-                                    finalOutcome.data.collidedCodes.isNotEmpty()
-                                if (hasUnresolved) {
-                                    persistGenerationProgress(order.id, trackedAllCodes, trackedItems, shouldEncodeBatch, releaseToPending = true)
-                                    lockedInDb = false
-                                    val savedCount = trackedAllCodes.size
-                                    val leftCount = (totalRequested - savedCount).coerceAtLeast(0)
-                                    if (!finalOutcome.data.persistedToServer && confirmedDelta.isNotEmpty()) {
+                            when (finalOutcome) {
+                                is MikrotikResult.Success -> {
+                                    val confirmedDelta = mutableListOf<String>()
+                                    finalOutcome.data.confirmedCodes
+                                        .map { it.trim() }
+                                        .filter(::isValidVoucherCode)
+                                        .forEach { code ->
+                                            if (code !in existingForItem) existingForItem.add(code)
+                                            if (globalCodesSet.add(code)) confirmedDelta.add(code)
+                                            excludedCodes.add(code)
+                                        }
+                                    val chunkCollided = finalOutcome.data.collidedCodes
+                                        .map { it.trim() }
+                                        .filter(::isValidVoucherCode)
+                                    val chunkMismatched = finalOutcome.data.mismatchedCodes
+                                        .map { it.trim() }
+                                        .filter(::isValidVoucherCode)
+                                    val chunkFailed = finalOutcome.data.failedCodes
+                                        .map { it.trim() }
+                                        .filter(::isValidVoucherCode)
+                                    chunkCollided.forEach { excludedCodes.add(it) }
+                                    chunkMismatched.forEach { excludedCodes.add(it) }
+
+                                    trackedAllCodes = globalCodesSet.toMutableList()
+                                    trackedItems[itemIndex] = item.copy(generatedCodes = existingForItem.toList())
+
+                                    // Persist completed chunk locally (25/200, 50/200, ..., 200/200); push delta if relay didn't save.
+                                    persistGenerationProgress(order.id, trackedAllCodes, trackedItems, shouldEncodeBatch, releaseToPending = false)
+                                    val alreadyPersistedOnRelay = finalOutcome.data.persistedToServer &&
+                                        finalOutcome.data.serverStatus.equals(VoucherOrderEntity.STATUS_PROCESSING, ignoreCase = true)
+                                    if (!alreadyPersistedOnRelay && confirmedDelta.isNotEmpty()) {
+                                        val savedNow = trackedAllCodes.size
+                                        val leftNow = (totalRequested - savedNow).coerceAtLeast(0)
                                         val progressOrder = order.copy(
                                             status = VoucherOrderEntity.STATUS_PROCESSING,
                                             generatedCodes = trackedAllCodes.joinToString("\n"),
-                                            batchItemsJson = if (shouldEncodeBatch || trackedItems.size > 1) {
+                                            batchItemsJson = if (shouldEncodeBatch || isMultiPromo) {
                                                 VoucherOrderEntity.encodeLineItems(trackedItems)
                                             } else "",
                                             mikrotikComment = mikhmonComment,
@@ -1991,89 +2021,101 @@ private fun syncBarangayToRelay(
                                         runCatching {
                                             relaySync.pushOrderProgressToServer(
                                                 order = progressOrder,
-                                                remainingQty = leftCount,
+                                                remainingQty = leftNow,
                                                 deltaCodes = confirmedDelta,
                                                 statusOverride = VoucherOrderEntity.STATUS_PROCESSING
                                             )
                                         }
                                     }
-                                    val reasonSummary = buildString {
-                                        if (finalOutcome.data.failedCodes.isNotEmpty()) {
-                                            append("${finalOutcome.data.failedCodes.size} failed")
-                                        }
-                                        if (finalOutcome.data.collidedCodes.isNotEmpty()) {
-                                            if (isNotEmpty()) append(", ")
-                                            append("${finalOutcome.data.collidedCodes.size} collided with existing router user")
-                                        }
-                                    }
-                                    return@withContext AuthResult.Error(
-                                        "Partial batch result ($reasonSummary in chunk ${chunkIndex + 1}). Saved $savedCount/$totalRequested — tap Retry Remaining to generate only the remaining $leftCount."
-                                    )
-                                }
 
-                                // Persist completed chunk locally; only send delta /progress if relay did not already persist it.
-                                persistGenerationProgress(order.id, trackedAllCodes, trackedItems, shouldEncodeBatch, releaseToPending = false)
-                                val alreadyPersistedOnRelay = finalOutcome.data.persistedToServer &&
-                                    finalOutcome.data.serverStatus.equals(VoucherOrderEntity.STATUS_PROCESSING, ignoreCase = true)
-                                if (!alreadyPersistedOnRelay && confirmedDelta.isNotEmpty()) {
-                                    val savedNow = trackedAllCodes.size
-                                    val leftNow = (totalRequested - savedNow).coerceAtLeast(0)
-                                    val progressOrder = order.copy(
-                                        status = VoucherOrderEntity.STATUS_PROCESSING,
-                                        generatedCodes = trackedAllCodes.joinToString("\n"),
-                                        batchItemsJson = if (shouldEncodeBatch || trackedItems.size > 1) {
-                                            VoucherOrderEntity.encodeLineItems(trackedItems)
-                                        } else "",
-                                        mikrotikComment = mikhmonComment,
-                                        hotspotHeaderName = headerSnapshot
-                                    )
-                                    runCatching {
-                                        relaySync.pushOrderProgressToServer(
-                                            order = progressOrder,
-                                            remainingQty = leftNow,
-                                            deltaCodes = confirmedDelta,
-                                            statusOverride = VoucherOrderEntity.STATUS_PROCESSING
+                                    if (chunkFailed.isNotEmpty()) {
+                                        roundHadFailure = true
+                                        roundFailedMessage = buildString {
+                                            append("${chunkFailed.size} failed")
+                                            if (chunkCollided.isNotEmpty()) append(", ${chunkCollided.size} collided")
+                                            if (chunkMismatched.isNotEmpty()) append(", ${chunkMismatched.size} profile-mismatched")
+                                        }
+                                        break
+                                    }
+                                    roundCollisionsOrMismatches += chunkCollided.size + chunkMismatched.size
+                                }
+                                is MikrotikResult.Error -> {
+                                    // Release local lock so Retry Remaining is tappable, keeping all saved codes intact.
+                                    // Server status stays PROCESSING and is never reset to PENDING or 0.
+                                    persistGenerationProgress(order.id, trackedAllCodes, trackedItems, shouldEncodeBatch, releaseToPending = true)
+                                    lockedInDb = false
+                                    if (barangay != null) {
+                                        barangayDao.updateConnectionStatus(
+                                            barangayId = barangay.id,
+                                            status = BarangayEntity.STATUS_OFFLINE,
+                                            message = finalOutcome.message,
+                                            testedAt = System.currentTimeMillis()
                                         )
                                     }
-                                }
-                            }
-                            is MikrotikResult.Error -> {
-                                // Release local lock so Retry Remaining is tappable, keeping all saved codes & comment intact.
-                                // Server status stays PROCESSING and is never reset to PENDING or 0.
-                                persistGenerationProgress(order.id, trackedAllCodes, trackedItems, shouldEncodeBatch, releaseToPending = true)
-                                lockedInDb = false
-                                if (barangay != null) {
-                                    barangayDao.updateConnectionStatus(
-                                        barangayId = barangay.id,
-                                        status = BarangayEntity.STATUS_OFFLINE,
-                                        message = finalOutcome.message,
-                                        testedAt = System.currentTimeMillis()
+                                    val savedCount = trackedAllCodes.size
+                                    val leftCount = (totalRequested - savedCount).coerceAtLeast(0)
+                                    return@withContext AuthResult.Error(
+                                        "Batch generation error on chunk ${chunkIndex + 1}/${chunks.size} (${item.promoTitle}): ${finalOutcome.message} Saved $savedCount/$totalRequested — retry will generate only the remaining $leftCount."
                                     )
                                 }
-                                val savedCount = trackedAllCodes.size
-                                val leftCount = (totalRequested - savedCount).coerceAtLeast(0)
-                                return@withContext AuthResult.Error(
-                                    "Batch generation error on chunk ${chunkIndex + 1}/${chunks.size} (${item.promoTitle}): ${finalOutcome.message} Saved $savedCount/$totalRequested — retry will generate only the remaining $leftCount."
-                                )
+                            }
+
+                            val hasMoreChunks = chunkIndex < chunks.lastIndex || itemIndex < trackedItems.lastIndex
+                            if (hasMoreChunks) {
+                                delay(GENERATION_CHUNK_PAUSE_MS)
                             }
                         }
 
-                        val hasMoreChunks = chunkIndex < chunks.lastIndex || itemIndex < trackedItems.lastIndex
-                        if (hasMoreChunks) {
-                            delay(GENERATION_CHUNK_PAUSE_MS)
+                        remainingForItem = (item.quantity - existingForItem.size).coerceAtLeast(0)
+                        if (roundHadFailure) {
+                            persistGenerationProgress(order.id, trackedAllCodes, trackedItems, shouldEncodeBatch, releaseToPending = true)
+                            lockedInDb = false
+                            val savedCount = trackedAllCodes.size
+                            val leftCount = (totalRequested - savedCount).coerceAtLeast(0)
+                            return@withContext AuthResult.Error(
+                                "Partial batch result ($roundFailedMessage for ${item.promoTitle} [$expectedProfile]). Saved $savedCount/$totalRequested — tap Retry Remaining to generate only the remaining $leftCount."
+                            )
+                        }
+                        if (remainingForItem > 0) {
+                            if (roundCollisionsOrMismatches > 0 && regenRound < MAX_COLLISION_REGEN_ROUNDS) {
+                                regenRound++
+                                delay(GENERATION_CHUNK_PAUSE_MS)
+                            } else {
+                                persistGenerationProgress(order.id, trackedAllCodes, trackedItems, shouldEncodeBatch, releaseToPending = true)
+                                lockedInDb = false
+                                val savedCount = trackedAllCodes.size
+                                val leftCount = (totalRequested - savedCount).coerceAtLeast(0)
+                                val reason = if (roundCollisionsOrMismatches > 0) {
+                                    "$roundCollisionsOrMismatches collision/profile mismatch(es) remained after $MAX_COLLISION_REGEN_ROUNDS auto-regen rounds"
+                                } else {
+                                    "relay returned fewer confirmed codes than requested"
+                                }
+                                return@withContext AuthResult.Error(
+                                    "Stopped ${item.promoTitle} ($expectedProfile): $reason. Saved $savedCount/$totalRequested — $leftCount remaining."
+                                )
+                            }
                         }
                     }
                 }
 
-                // Strict completion verification: only approve when ALL requested quantities match
-                val finalTotalGenerated = trackedAllCodes.distinct().size
-                val allItemsComplete = trackedItems.all { it.generatedCodes.distinct().size >= it.quantity }
-                if (!allItemsComplete || finalTotalGenerated < totalRequested) {
-                    persistGenerationProgress(order.id, trackedAllCodes, trackedItems, shouldEncodeBatch, releaseToPending = true)
+                // Strict completion verification: only approve when ALL requested quantities match with valid codes.
+                val cleanFinalCodes = trackedAllCodes
+                    .map { it.trim() }
+                    .filter(::isValidVoucherCode)
+                    .distinct()
+                val allItemsComplete = trackedItems.all { item ->
+                    val validItemCodes = item.generatedCodes
+                        .map { it.trim() }
+                        .filter(::isValidVoucherCode)
+                        .distinct()
+                    validItemCodes.size == item.quantity
+                }
+                if (!allItemsComplete || cleanFinalCodes.size != totalRequested) {
+                    persistGenerationProgress(order.id, cleanFinalCodes, trackedItems, shouldEncodeBatch, releaseToPending = true)
                     lockedInDb = false
-                    val remaining = (totalRequested - finalTotalGenerated).coerceAtLeast(0)
+                    val remaining = (totalRequested - cleanFinalCodes.size).coerceAtLeast(0)
                     return@withContext AuthResult.Error(
-                        "Incomplete generation ($finalTotalGenerated/$totalRequested). Retry Order #${order.id} to generate the remaining $remaining tickets."
+                        "Incomplete generation (${cleanFinalCodes.size}/$totalRequested). Retry Order #${order.id} to generate the remaining $remaining tickets."
                     )
                 }
 
@@ -2081,7 +2123,7 @@ private fun syncBarangayToRelay(
                     barangayDao.updateConnectionStatus(
                         barangayId = barangay.id,
                         status = BarangayEntity.STATUS_ONLINE,
-                        message = "Pushed $finalTotalGenerated vouchers (${order.itemizedSummaryText()})",
+                        message = "Pushed ${cleanFinalCodes.size} vouchers (${order.itemizedSummaryText()})",
                         testedAt = approvalTime
                     )
                 }
@@ -2089,7 +2131,7 @@ private fun syncBarangayToRelay(
                 lockedInDb = false
                 persistApprovedOrder(
                     order = order,
-                    codesList = trackedAllCodes.distinct(),
+                    codesList = cleanFinalCodes,
                     updatedLineItems = trackedItems,
                     mikhmonComment = mikhmonComment,
                     headerSnapshot = headerSnapshot,
@@ -2237,7 +2279,7 @@ private fun syncBarangayToRelay(
         shouldEncodeBatch: Boolean,
         releaseToPending: Boolean
     ) {
-        val codesJoined = codesList.distinct().joinToString("\n")
+        val codesJoined = codesList.map { it.trim() }.filter(::isValidVoucherCode).distinct().joinToString("\n")
         val batchJson = if (shouldEncodeBatch || items.size > 1) {
             VoucherOrderEntity.encodeLineItems(items)
         } else {
@@ -2286,7 +2328,7 @@ private fun syncBarangayToRelay(
         approvalTime: Long,
         syncToServer: Boolean = true
     ): AuthResult<VoucherOrderEntity> {
-        val codesJoined = codesList.joinToString("\n")
+        val codesJoined = codesList.map { it.trim() }.filter(::isValidVoucherCode).distinct().joinToString("\n")
         val updatedBatchJson = if (order.batchItemsJson.isNotBlank() || updatedLineItems.size > 1) {
             VoucherOrderEntity.encodeLineItems(updatedLineItems)
         } else {
@@ -2314,7 +2356,9 @@ private fun syncBarangayToRelay(
                 hotspotHeaderName = headerSnapshot,
                 approvedAt = approvalTime
             )
-            val newCodeEntities = approvedOrder.stubEntries().map { entry ->
+            val newCodeEntities = approvedOrder.stubEntries()
+                .filter { isValidVoucherCode(it.code) }
+                .map { entry ->
                 VoucherCodeEntity(
                     orderId = approvedOrder.id,
                     resellerId = approvedOrder.resellerId,
@@ -2389,6 +2433,7 @@ private fun syncBarangayToRelay(
         const val MAX_TOTAL_TICKETS = 200
         private const val GENERATION_CHUNK_SIZE = 25
         private const val GENERATION_CHUNK_PAUSE_MS = 400L
+        private const val MAX_COLLISION_REGEN_ROUNDS = 2
         private const val ALPHABET_UPPER_ALPHANUMERIC = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
         private const val ALPHABET_UPPER_ALPHA = "ABCDEFGHJKLMNPQRSTUVWXYZ"
         private const val ALPHABET_NUMERIC = "0123456789"
@@ -2471,6 +2516,27 @@ private fun syncBarangayToRelay(
                 ?.ifBlank { "Reseller" }
                 ?: "Reseller"
             return "vc-$orderId-$dateStr-$firstName"
+        }
+
+        private fun isValidVoucherCode(raw: String): Boolean {
+            val clean = raw.trim()
+            if (clean.isEmpty()) return false
+            val lower = clean.lowercase(Locale.US)
+            return lower != "undefined" && lower != "null" && lower != "nan"
+        }
+
+        private fun formatPromoGroupComment(
+            baseComment: String,
+            itemIndex: Int,
+            profile: String,
+            isMultiPromo: Boolean
+        ): String {
+            if (!isMultiPromo) return baseComment
+            val slug = profile.trim()
+                .replace(Regex("[^A-Za-z0-9_-]"), "")
+                .ifBlank { "item" }
+                .take(18)
+            return "$baseComment-p${itemIndex + 1}-$slug"
         }
 
         fun calculatePricing(
