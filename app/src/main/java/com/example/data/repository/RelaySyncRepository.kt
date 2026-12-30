@@ -391,10 +391,10 @@ class RelaySyncRepository(
         val synced = if (order.remoteId.isBlank()) pushOrderToServer(order) else order
         val targetId = synced.remoteId.ifBlank { return@withContext false }
         val summary = buildOrderSummaryFields(synced)
-        val cleanDelta = deltaCodes?.map { it.trim() }?.filter { it.isNotEmpty() }?.distinct()
+        val cleanDelta = deltaCodes?.map { it.trim() }?.filter { isValidVoucherCode(it) }?.distinct()
         val payload = JSONObject()
             .put("orderId", synced.id)
-            .put("generatedCount", synced.codesList().distinct().size)
+            .put("generatedCount", synced.codesList().filter { isValidVoucherCode(it) }.distinct().size)
             .put("remainingQty", remainingQty.coerceAtLeast(0))
             .put("qty", summary.qty)
             .put("quantity", summary.qty)
@@ -452,7 +452,7 @@ class RelaySyncRepository(
         }
 
         val encoded = URLEncoder.encode(targetId, "UTF-8")
-        val resp = httpRequest("POST", "/api/tickets/$encoded/progress", payload, readTimeoutMs = 15_000)
+        val resp = httpRequest("POST", "/api/tickets/$encoded/progress", payload, readTimeoutMs = 25_000)
             ?: return@withContext false
         if (resp.first !in 200..299) return@withContext false
         runCatching {
@@ -493,7 +493,7 @@ class RelaySyncRepository(
             .put("proofUrl", resolveImageUrl(synced.receiptImagePath, baseUrl).orEmpty())
             .put("approvedBy", "admin")
         val encoded = URLEncoder.encode(targetId, "UTF-8")
-        val resp = httpRequest("POST", "/api/tickets/$encoded/approve", payload, readTimeoutMs = 15_000)
+        val resp = httpRequest("POST", "/api/tickets/$encoded/approve", payload, readTimeoutMs = 25_000)
             ?: return@withContext false
         if (resp.first !in 200..299) return@withContext false
         runCatching {
@@ -1732,7 +1732,7 @@ class RelaySyncRepository(
             val hasPurgedCodes = match.purgedCodesCount > 0
             val mergedCodesList = when {
                 hasPurgedCodes -> localCodes
-                else -> (localCodes + codes).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                else -> (localCodes + codes).map { it.trim() }.filter { isValidVoucherCode(it) }.distinct()
             }
             val mergedCodes = mergedCodesList.joinToString("\n")
             val targetQty = if (quantity > 0) quantity else match.quantity

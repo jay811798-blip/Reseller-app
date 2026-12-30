@@ -1653,11 +1653,15 @@ private fun syncBarangayToRelay(
         }
     }
 
-    suspend fun approveOrderAndGenerateTickets(orderId: Long): AuthResult<VoucherOrderEntity> =
+    suspend fun approveOrderAndGenerateTickets(
+        orderId: Long,
+        chunkSize: Int = DEFAULT_GENERATION_CHUNK_SIZE
+    ): AuthResult<VoucherOrderEntity> =
         withContext(Dispatchers.IO) {
             if (!approvingOrderIds.add(orderId)) {
                 return@withContext AuthResult.Error("Order #$orderId is already processing.")
             }
+            val effectiveChunkSize = chunkSize.coerceIn(1, MAX_TOTAL_TICKETS)
 
             var lockedInDb = false
             var trackedItems: MutableList<OrderLineItem> = mutableListOf()
@@ -1843,86 +1847,95 @@ private fun syncBarangayToRelay(
                         .distinct()
                         .toMutableList()
 
-                    // Isolated filtered router guard: query ONLY ?comment=<groupComment> with profile property.
-                    val existingRouterUsers = mikrotikClient.fetchHotspotUsersWithMode(
-                        routerHostPort = targetHost,
-                        username = targetUser,
-                        password = targetPass,
-                        apiMode = targetMode,
-                        commentFilter = groupComment,
-                        proplist = ".id,name,comment,profile"
-                    )
-                    when (existingRouterUsers) {
-                        is MikrotikResult.Success -> {
-                            val orderCommentPrefix = "vc-${order.id}-"
-                            val newlyAttachedForGroup = mutableListOf<String>()
-                            for (routerUser in existingRouterUsers.data) {
-                                val code = routerUser.name.trim()
-                                if (!isValidVoucherCode(code)) continue
-                                excludedCodes.add(code)
-                                if (code in globalCodesSet || existingForItem.size >= item.quantity) continue
-                                val userComment = routerUser.comment.trim()
-                                val commentMatches = if (isMultiPromo) {
-                                    userComment.equals(groupComment, ignoreCase = true)
-                                } else {
-                                    userComment.equals(groupComment, ignoreCase = true) ||
-                                        userComment.startsWith(orderCommentPrefix, ignoreCase = true)
+                    // Local helper: filtered ?comment=<groupComment> reconciliation (never dumps all hotspot users).
+                    suspend fun reconcileGroupFromRouter(): String? {
+                        val existingRouterUsers = mikrotikClient.fetchHotspotUsersWithMode(
+                            routerHostPort = targetHost,
+                            username = targetUser,
+                            password = targetPass,
+                            apiMode = targetMode,
+                            commentFilter = groupComment,
+                            proplist = ".id,name,comment,profile"
+                        )
+                        return when (existingRouterUsers) {
+                            is MikrotikResult.Success -> {
+                                val orderCommentPrefix = "vc-${order.id}-"
+                                val newlyAttachedForGroup = mutableListOf<String>()
+                                for (routerUser in existingRouterUsers.data) {
+                                    val code = routerUser.name.trim()
+                                    if (!isValidVoucherCode(code)) continue
+                                    excludedCodes.add(code)
+                                    if (code in globalCodesSet || existingForItem.size >= item.quantity) continue
+                                    val userComment = routerUser.comment.trim()
+                                    val commentMatches = if (isMultiPromo) {
+                                        userComment.equals(groupComment, ignoreCase = true)
+                                    } else {
+                                        userComment.equals(groupComment, ignoreCase = true) ||
+                                            userComment.startsWith(orderCommentPrefix, ignoreCase = true)
+                                    }
+                                    // Strict profile guard: never attach a mismatched-profile router user to this promo slot.
+                                    val profileMatches = routerUser.profile.trim().equals(expectedProfile, ignoreCase = true)
+                                    if (commentMatches && profileMatches) {
+                                        existingForItem.add(code)
+                                        globalCodesSet.add(code)
+                                        newlyAttachedForGroup.add(code)
+                                    }
                                 }
-                                // Strict profile guard: never attach a mismatched-profile router user to this promo slot.
-                                val profileMatches = routerUser.profile.trim().equals(expectedProfile, ignoreCase = true)
-                                if (commentMatches && profileMatches) {
-                                    existingForItem.add(code)
-                                    globalCodesSet.add(code)
-                                    newlyAttachedForGroup.add(code)
+                                if (newlyAttachedForGroup.isNotEmpty()) {
+                                    trackedItems[itemIndex] = item.copy(generatedCodes = existingForItem.toList())
+                                    trackedAllCodes = globalCodesSet.toMutableList()
+                                    persistGenerationProgress(
+                                        orderId = order.id,
+                                        codesList = trackedAllCodes,
+                                        items = trackedItems,
+                                        shouldEncodeBatch = shouldEncodeBatch,
+                                        releaseToPending = false
+                                    )
+                                    val progressOrder = order.copy(
+                                        status = VoucherOrderEntity.STATUS_PROCESSING,
+                                        generatedCodes = trackedAllCodes.joinToString("\n"),
+                                        batchItemsJson = if (shouldEncodeBatch || isMultiPromo) {
+                                            VoucherOrderEntity.encodeLineItems(trackedItems)
+                                        } else "",
+                                        mikrotikComment = mikhmonComment,
+                                        hotspotHeaderName = headerSnapshot
+                                    )
+                                    val remainingAfterAttach = (totalRequested - trackedAllCodes.size).coerceAtLeast(0)
+                                    runCatching {
+                                        relaySync.pushOrderProgressToServer(
+                                            order = progressOrder,
+                                            remainingQty = remainingAfterAttach,
+                                            deltaCodes = newlyAttachedForGroup,
+                                            statusOverride = VoucherOrderEntity.STATUS_PROCESSING
+                                        )
+                                    }
                                 }
+                                null
                             }
-                            if (newlyAttachedForGroup.isNotEmpty()) {
-                                trackedItems[itemIndex] = item.copy(generatedCodes = existingForItem.toList())
-                                trackedAllCodes = globalCodesSet.toMutableList()
-                                persistGenerationProgress(
-                                    orderId = order.id,
-                                    codesList = trackedAllCodes,
-                                    items = trackedItems,
-                                    shouldEncodeBatch = shouldEncodeBatch,
-                                    releaseToPending = false
-                                )
-                                val progressOrder = order.copy(
-                                    status = VoucherOrderEntity.STATUS_PROCESSING,
-                                    generatedCodes = trackedAllCodes.joinToString("\n"),
-                                    batchItemsJson = if (shouldEncodeBatch || isMultiPromo) {
-                                        VoucherOrderEntity.encodeLineItems(trackedItems)
-                                    } else "",
-                                    mikrotikComment = mikhmonComment,
-                                    hotspotHeaderName = headerSnapshot
-                                )
-                                val remainingAfterAttach = (totalRequested - trackedAllCodes.size).coerceAtLeast(0)
-                                runCatching {
-                                    relaySync.pushOrderProgressToServer(
-                                        order = progressOrder,
-                                        remainingQty = remainingAfterAttach,
-                                        deltaCodes = newlyAttachedForGroup,
-                                        statusOverride = VoucherOrderEntity.STATUS_PROCESSING
+                            is MikrotikResult.Error -> {
+                                if (barangay != null) {
+                                    barangayDao.updateConnectionStatus(
+                                        barangayId = barangay.id,
+                                        status = BarangayEntity.STATUS_OFFLINE,
+                                        message = existingRouterUsers.message,
+                                        testedAt = System.currentTimeMillis()
                                     )
                                 }
+                                existingRouterUsers.message
                             }
                         }
-                        is MikrotikResult.Error -> {
-                            persistGenerationProgress(order.id, trackedAllCodes, trackedItems, shouldEncodeBatch, releaseToPending = true)
-                            lockedInDb = false
-                            if (barangay != null) {
-                                barangayDao.updateConnectionStatus(
-                                    barangayId = barangay.id,
-                                    status = BarangayEntity.STATUS_OFFLINE,
-                                    message = existingRouterUsers.message,
-                                    testedAt = System.currentTimeMillis()
-                                )
-                            }
-                            val savedCount = trackedAllCodes.size
-                            val leftCount = (totalRequested - savedCount).coerceAtLeast(0)
-                            return@withContext AuthResult.Error(
-                                "Could not check existing MikroTik users for ${item.promoTitle} ($expectedProfile): ${existingRouterUsers.message} Saved $savedCount/$totalRequested — $leftCount remaining."
-                            )
-                        }
+                    }
+
+                    // Isolated filtered router guard before generating any new vouchers for this promo group.
+                    val initialCheckError = reconcileGroupFromRouter()
+                    if (initialCheckError != null) {
+                        persistGenerationProgress(order.id, trackedAllCodes, trackedItems, shouldEncodeBatch, releaseToPending = true)
+                        lockedInDb = false
+                        val savedCount = trackedAllCodes.size
+                        val leftCount = (totalRequested - savedCount).coerceAtLeast(0)
+                        return@withContext AuthResult.Error(
+                            "Could not check existing MikroTik users for ${item.promoTitle} ($expectedProfile): $initialCheckError Saved $savedCount/$totalRequested — $leftCount remaining."
+                        )
                     }
 
                     var remainingForItem = (item.quantity - existingForItem.size).coerceAtLeast(0)
@@ -1938,6 +1951,7 @@ private fun syncBarangayToRelay(
                     )
 
                     var regenRound = 0
+                    var partialReconcileRound = 0
                     while (remainingForItem > 0 && regenRound <= MAX_COLLISION_REGEN_ROUNDS) {
                         val newCodesForItem = generateUniqueVoucherCodes(
                             quantity = remainingForItem,
@@ -1952,13 +1966,14 @@ private fun syncBarangayToRelay(
                             )
                         }
 
-                        val chunks = newCodesForItem.chunked(GENERATION_CHUNK_SIZE)
+                        val chunks = newCodesForItem.chunked(effectiveChunkSize)
                         var roundCollisionsOrMismatches = 0
                         var roundHadFailure = false
+                        var roundConfirmedAny = false
                         var roundFailedMessage = ""
 
                         for ((chunkIndex, chunk) in chunks.withIndex()) {
-                            // Single socket-retry layer lives on the relay; Android sends one request per 25-pc chunk.
+                            // Single socket-retry layer lives on the relay; Android sends one request per batch chunk.
                             val finalOutcome = mikrotikClient.generateVouchersBatchWithMode(
                                 routerHostPort = targetHost,
                                 username = targetUser,
@@ -1983,10 +1998,15 @@ private fun syncBarangayToRelay(
                                         .map { it.trim() }
                                         .filter(::isValidVoucherCode)
                                         .forEach { code ->
-                                            if (code !in existingForItem) existingForItem.add(code)
-                                            if (globalCodesSet.add(code)) confirmedDelta.add(code)
                                             excludedCodes.add(code)
+                                            if (code !in existingForItem && existingForItem.size < item.quantity) {
+                                                existingForItem.add(code)
+                                                if (globalCodesSet.add(code)) confirmedDelta.add(code)
+                                            }
                                         }
+                                    if (confirmedDelta.isNotEmpty()) {
+                                        roundConfirmedAny = true
+                                    }
                                     val chunkCollided = finalOutcome.data.collidedCodes
                                         .map { it.trim() }
                                         .filter(::isValidVoucherCode)
@@ -2002,9 +2022,10 @@ private fun syncBarangayToRelay(
                                     trackedAllCodes = globalCodesSet.toMutableList()
                                     trackedItems[itemIndex] = item.copy(generatedCodes = existingForItem.toList())
 
-                                    // Persist completed chunk locally (25/200, 50/200, ..., 200/200); push delta if relay didn't save.
+                                    // Persist completed/partial chunk locally immediately (including HTTP 502 partial results).
                                     persistGenerationProgress(order.id, trackedAllCodes, trackedItems, shouldEncodeBatch, releaseToPending = false)
-                                    val alreadyPersistedOnRelay = finalOutcome.data.persistedToServer &&
+                                    val alreadyPersistedOnRelay = finalOutcome.data.isHttpSuccess &&
+                                        finalOutcome.data.persistedToServer &&
                                         finalOutcome.data.serverStatus.equals(VoucherOrderEntity.STATUS_PROCESSING, ignoreCase = true)
                                     if (!alreadyPersistedOnRelay && confirmedDelta.isNotEmpty()) {
                                         val savedNow = trackedAllCodes.size
@@ -2028,12 +2049,27 @@ private fun syncBarangayToRelay(
                                         }
                                     }
 
-                                    if (chunkFailed.isNotEmpty()) {
+                                    if (chunkFailed.isNotEmpty() || !finalOutcome.data.isHttpSuccess) {
                                         roundHadFailure = true
                                         roundFailedMessage = buildString {
-                                            append("${chunkFailed.size} failed")
-                                            if (chunkCollided.isNotEmpty()) append(", ${chunkCollided.size} collided")
-                                            if (chunkMismatched.isNotEmpty()) append(", ${chunkMismatched.size} profile-mismatched")
+                                            if (!finalOutcome.data.isHttpSuccess) {
+                                                append("HTTP ${finalOutcome.data.httpStatusCode}")
+                                                if (finalOutcome.data.serverErrorMessage.isNotBlank()) {
+                                                    append(" (${finalOutcome.data.serverErrorMessage})")
+                                                }
+                                            }
+                                            if (chunkFailed.isNotEmpty()) {
+                                                if (isNotEmpty()) append(", ")
+                                                append("${chunkFailed.size} failed")
+                                            }
+                                            if (chunkCollided.isNotEmpty()) {
+                                                if (isNotEmpty()) append(", ")
+                                                append("${chunkCollided.size} collided")
+                                            }
+                                            if (chunkMismatched.isNotEmpty()) {
+                                                if (isNotEmpty()) append(", ")
+                                                append("${chunkMismatched.size} profile-mismatched")
+                                            }
                                         }
                                         break
                                     }
@@ -2068,6 +2104,16 @@ private fun syncBarangayToRelay(
 
                         remainingForItem = (item.quantity - existingForItem.size).coerceAtLeast(0)
                         if (roundHadFailure) {
+                            // After partial progress, reconcile existing router vouchers before retrying remaining codes.
+                            if (remainingForItem > 0 && roundConfirmedAny && partialReconcileRound < MAX_PARTIAL_RECONCILE_RETRIES) {
+                                partialReconcileRound++
+                                delay(GENERATION_CHUNK_PAUSE_MS)
+                                val reconcileErr = reconcileGroupFromRouter()
+                                if (reconcileErr == null) {
+                                    remainingForItem = (item.quantity - existingForItem.size).coerceAtLeast(0)
+                                    continue
+                                }
+                            }
                             persistGenerationProgress(order.id, trackedAllCodes, trackedItems, shouldEncodeBatch, releaseToPending = true)
                             lockedInDb = false
                             val savedCount = trackedAllCodes.size
@@ -2431,9 +2477,10 @@ private fun syncBarangayToRelay(
 
     companion object {
         const val MAX_TOTAL_TICKETS = 200
-        private const val GENERATION_CHUNK_SIZE = 25
+        const val DEFAULT_GENERATION_CHUNK_SIZE = 25
         private const val GENERATION_CHUNK_PAUSE_MS = 400L
         private const val MAX_COLLISION_REGEN_ROUNDS = 2
+        private const val MAX_PARTIAL_RECONCILE_RETRIES = 2
         private const val ALPHABET_UPPER_ALPHANUMERIC = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
         private const val ALPHABET_UPPER_ALPHA = "ABCDEFGHJKLMNPQRSTUVWXYZ"
         private const val ALPHABET_NUMERIC = "0123456789"

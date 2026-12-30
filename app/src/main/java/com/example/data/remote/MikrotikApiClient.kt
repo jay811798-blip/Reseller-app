@@ -50,11 +50,19 @@ data class MikrotikBatchVoucherResult(
     val failedCodes: List<String> = emptyList(),
     val totalForComment: Int? = null,
     val persistedToServer: Boolean = false,
-    val serverStatus: String = ""
+    val serverStatus: String = "",
+    val httpStatusCode: Int = 200,
+    val serverErrorMessage: String = ""
 ) {
+    val isHttpSuccess: Boolean
+        get() = httpStatusCode in 200..299
+
     val confirmedCodes: List<String>
         get() = (existingCodes + createdCodes).map { it.trim() }.filter {
-            it.isNotEmpty() && !it.equals("undefined", ignoreCase = true) && !it.equals("null", ignoreCase = true)
+            it.isNotEmpty() &&
+                !it.equals("undefined", ignoreCase = true) &&
+                !it.equals("null", ignoreCase = true) &&
+                !it.equals("nan", ignoreCase = true)
         }.distinct()
 }
 
@@ -1022,10 +1030,12 @@ if (parseError != null || json == null) {
             put("mikrotikProfile", profile)
             put("comment", comment)
             put("codes", codesArr)
+            put("qty", cleanCodes.size)
+            put("count", cleanCodes.size)
             put("quantity", cleanCodes.size)
             put("chunkSize", cleanCodes.size)
             put("idempotent", true)
-            put("timeoutSec", 20)
+            put("timeoutSec", BATCH_ROUTER_TIMEOUT_SEC)
             if (requestedQty > 0) put("requestedQty", requestedQty)
             if (ticketId.isNotBlank()) put("ticketId", ticketId)
             if (orderId > 0L) put("orderId", orderId)
@@ -1042,20 +1052,81 @@ if (parseError != null || json == null) {
             jsonPayload = payload
         )
         val batchClient = client.newBuilder()
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
+            .connectTimeout(BATCH_CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .readTimeout(BATCH_READ_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .writeTimeout(BATCH_WRITE_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .callTimeout(BATCH_CALL_TIMEOUT_SEC, TimeUnit.SECONDS)
             .build()
 
         return@withContext try {
             batchClient.newCall(request).execute().use { response ->
                 val rawBody = response.body?.string().orEmpty()
+                val httpCode = response.code
+                val (json, parseError) = parseJsonOrError(rawBody, httpCode, RELAY_BATCH_GENERATE_PATH)
+                val hasStructuredLists = json != null && (
+                    json.has("createdCodes") || json.has("created") || json.has("addedCodes") ||
+                        json.has("existingCodes") || json.has("existing") ||
+                        json.has("skippedCodes") || json.has("skipped") ||
+                        json.has("collidedCodes") || json.has("collided") ||
+                        json.has("mismatchedCodes") || json.has("mismatched") ||
+                        json.has("failedCodes") || json.has("failed")
+                    )
+
                 if (!response.isSuccessful) {
-                    val msg = if (response.code == 404) {
+                    // Preserve confirmed partial results on HTTP 502 (or any non-2xx JSON carrying code arrays).
+                    if (json != null && hasStructuredLists) {
+                        val created = parseStringList(
+                            json.optJSONArray("createdCodes")
+                                ?: json.optJSONArray("created")
+                                ?: json.optJSONArray("addedCodes")
+                        )
+                        val existing = parseStringList(
+                            json.optJSONArray("existingCodes")
+                                ?: json.optJSONArray("existing")
+                                ?: json.optJSONArray("skippedCodes")
+                                ?: json.optJSONArray("skipped")
+                        )
+                        val collided = parseStringList(
+                            json.optJSONArray("collidedCodes") ?: json.optJSONArray("collided")
+                        )
+                        val mismatched = parseStringList(
+                            json.optJSONArray("mismatchedCodes") ?: json.optJSONArray("mismatched")
+                        )
+                        val failed = parseStringList(
+                            json.optJSONArray("failedCodes") ?: json.optJSONArray("failed")
+                        )
+                        val anyStructuredEntries = created.isNotEmpty() || existing.isNotEmpty() ||
+                            collided.isNotEmpty() || mismatched.isNotEmpty() || failed.isNotEmpty()
+                        if (anyStructuredEntries) {
+                            val totalForComment = if (json.has("totalForComment") && !json.isNull("totalForComment")) {
+                                json.optInt("totalForComment", -1).takeIf { it >= 0 }
+                            } else null
+                            return@use MikrotikResult.Success(
+                                MikrotikBatchVoucherResult(
+                                    createdCodes = created,
+                                    existingCodes = existing,
+                                    collidedCodes = collided,
+                                    mismatchedCodes = mismatched,
+                                    failedCodes = failed,
+                                    totalForComment = totalForComment,
+                                    persistedToServer = json.optBoolean("persistedToTicket", false),
+                                    serverStatus = json.optString("status"),
+                                    httpStatusCode = httpCode,
+                                    serverErrorMessage = formatHttpError(
+                                        code = httpCode,
+                                        rawBody = rawBody,
+                                        target = trimmedHost,
+                                        viaRelay = true
+                                    )
+                                )
+                            )
+                        }
+                    }
+                    val msg = if (httpCode == 404) {
                         "Relay endpoint $RELAY_BATCH_GENERATE_PATH not found (HTTP 404). Update /opt/mikrotik-relay/index.js and restart the relay."
                     } else {
                         formatHttpError(
-                            code = response.code,
+                            code = httpCode,
                             rawBody = rawBody,
                             target = trimmedHost,
                             viaRelay = true
@@ -1063,15 +1134,10 @@ if (parseError != null || json == null) {
                     }
                     return@use MikrotikResult.Error(msg)
                 }
-                val (json, parseError) = parseJsonOrError(rawBody, response.code, RELAY_BATCH_GENERATE_PATH)
+
                 if (parseError != null || json == null) {
                     return@use MikrotikResult.Error(parseError ?: "Invalid batch voucher response.")
                 }
-                val hasStructuredLists = json.has("createdCodes") ||
-                    json.has("existingCodes") ||
-                    json.has("collidedCodes") ||
-                    json.has("mismatchedCodes") ||
-                    json.has("failedCodes")
                 if (json.has("ok") && !json.optBoolean("ok", true) && !hasStructuredLists) {
                     return@use MikrotikResult.Error(formatRelayJsonError(json, trimmedHost))
                 }
@@ -1112,7 +1178,11 @@ if (parseError != null || json == null) {
                         failedCodes = failed,
                         totalForComment = totalForComment,
                         persistedToServer = json.optBoolean("persistedToTicket", false),
-                        serverStatus = json.optString("status")
+                        serverStatus = json.optString("status"),
+                        httpStatusCode = httpCode,
+                        serverErrorMessage = if (json.has("ok") && !json.optBoolean("ok", true)) {
+                            formatRelayJsonError(json, trimmedHost)
+                        } else ""
                     )
                 )
             }
@@ -1330,7 +1400,7 @@ if (parseError != null || json == null) {
             put("username", username)
             put("user", username)
             put("password", password)
-            put("timeoutSec", 20)
+            put("timeoutSec", 25)
             if (cleanComment.isNotEmpty()) put("comment", cleanComment)
             if (cleanProplist.isNotEmpty()) put("proplist", cleanProplist)
         }.toString()
@@ -1341,15 +1411,17 @@ if (parseError != null || json == null) {
         )
         val usersClient = if (cleanComment.isNotEmpty()) {
             client.newBuilder()
-                .connectTimeout(10, TimeUnit.SECONDS)
-                .readTimeout(20, TimeUnit.SECONDS)
-                .writeTimeout(10, TimeUnit.SECONDS)
+                .connectTimeout(12, TimeUnit.SECONDS)
+                .readTimeout(25, TimeUnit.SECONDS)
+                .writeTimeout(12, TimeUnit.SECONDS)
+                .callTimeout(35, TimeUnit.SECONDS)
                 .build()
         } else {
             client.newBuilder()
-                .connectTimeout(10, TimeUnit.SECONDS)
-                .readTimeout(25, TimeUnit.SECONDS)
-                .writeTimeout(10, TimeUnit.SECONDS)
+                .connectTimeout(12, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .writeTimeout(12, TimeUnit.SECONDS)
+                .callTimeout(40, TimeUnit.SECONDS)
                 .build()
         }
 
@@ -1485,6 +1557,11 @@ if (parseError != null || json == null) {
         const val RELAY_CREATE_USER_PATH = "/generate-voucher"
         const val RELAY_BATCH_GENERATE_PATH = "/api/generate-vouchers-batch"
         const val RELAY_LIST_USERS_PATH = "/api/hotspot/users"
+        const val BATCH_ROUTER_TIMEOUT_SEC = 30
+        const val BATCH_CONNECT_TIMEOUT_SEC = 15L
+        const val BATCH_WRITE_TIMEOUT_SEC = 30L
+        const val BATCH_READ_TIMEOUT_SEC = 120L
+        const val BATCH_CALL_TIMEOUT_SEC = 135L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         fun parseRouterOsDurationToSeconds(raw: String?): Long {

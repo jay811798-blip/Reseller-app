@@ -60,7 +60,7 @@ data class VoucherOrderEntity(
     val purgedCodesCount: Int = 0
 ) {
     fun codesList(): List<String> = runCatching {
-        generatedCodes.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+        generatedCodes.split("\n").map { it.trim() }.filter(::isValidCode).distinct()
     }.getOrDefault(emptyList())
 
     val safeRedeemedCount: Int
@@ -127,10 +127,11 @@ data class VoucherOrderEntity(
 
     fun stubEntries(): List<VoucherStubEntry> = runCatching {
         val items = lineItems()
+        val seen = mutableSetOf<String>()
         val perItemEntries = items.flatMap { item ->
             item.generatedCodes.mapNotNull { code ->
                 val clean = code.trim()
-                if (clean.isEmpty()) null
+                if (!isValidCode(clean) || !seen.add(clean)) null
                 else VoucherStubEntry(
                     code = clean,
                     unitPrice = safeDouble(item.unitPrice),
@@ -142,9 +143,11 @@ data class VoucherOrderEntity(
         if (perItemEntries.isNotEmpty()) {
             return@runCatching perItemEntries
         }
-        codesList().map { code ->
-            VoucherStubEntry(
-                code = code,
+        codesList().mapNotNull { code ->
+            val clean = code.trim()
+            if (!isValidCode(clean) || !seen.add(clean)) null
+            else VoucherStubEntry(
+                code = clean,
                 unitPrice = safeDouble(unitPrice),
                 promoTitle = normalizePesoText(promoTitle).ifBlank { "Ticket Promo" },
                 mikrotikProfile = mikrotikProfile.ifBlank { "default" }
@@ -174,11 +177,18 @@ data class VoucherOrderEntity(
             }
         }
 
+        private fun isValidCode(raw: String): Boolean {
+            val clean = raw.trim()
+            if (clean.isEmpty()) return false
+            val lower = clean.lowercase(Locale.US)
+            return lower != "undefined" && lower != "null" && lower != "nan"
+        }
+
         fun encodeLineItems(items: List<OrderLineItem>): String {
             val array = JSONArray()
             items.forEach { item ->
                 val codesArray = JSONArray()
-                item.generatedCodes.forEach { codesArray.put(it) }
+                item.generatedCodes.map { it.trim() }.filter(::isValidCode).distinct().forEach { codesArray.put(it) }
                 val obj = JSONObject().apply {
                     put("promoId", item.promoId)
                     put("promoTitle", item.promoTitle)
