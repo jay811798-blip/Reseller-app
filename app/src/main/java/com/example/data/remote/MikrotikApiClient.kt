@@ -45,6 +45,7 @@ data class MikrotikHotspotUser(
 data class MikrotikBatchVoucherResult(
     val createdCodes: List<String> = emptyList(),
     val existingCodes: List<String> = emptyList(),
+    val collidedCodes: List<String> = emptyList(),
     val failedCodes: List<String> = emptyList(),
     val totalForComment: Int? = null,
     val persistedToServer: Boolean = false,
@@ -169,7 +170,9 @@ suspend fun saveRouterSettings(
         routerHostPort: String,
         username: String,
         password: String,
-        apiMode: String
+        apiMode: String,
+        commentFilter: String = "",
+        proplist: String = ""
     ): MikrotikResult<List<MikrotikHotspotUser>> =
         MikrotikResult.Error("Hotspot user sync is not implemented.")
 
@@ -1018,6 +1021,7 @@ if (parseError != null || json == null) {
             put("quantity", cleanCodes.size)
             put("chunkSize", cleanCodes.size)
             put("idempotent", true)
+            put("timeoutSec", 20)
             if (requestedQty > 0) put("requestedQty", requestedQty)
             if (ticketId.isNotBlank()) put("ticketId", ticketId)
             if (orderId > 0L) put("orderId", orderId)
@@ -1070,10 +1074,13 @@ if (parseError != null || json == null) {
                         ?: json.optJSONArray("skippedCodes")
                         ?: json.optJSONArray("skipped")
                 )
+                val collided = parseStringList(
+                    json.optJSONArray("collidedCodes") ?: json.optJSONArray("collided")
+                )
                 val failed = parseStringList(
                     json.optJSONArray("failedCodes") ?: json.optJSONArray("failed")
                 )
-                val allReturned = if (created.isEmpty() && existing.isEmpty() && failed.isEmpty()) {
+                val allReturned = if (created.isEmpty() && existing.isEmpty() && collided.isEmpty() && failed.isEmpty()) {
                     parseStringList(json.optJSONArray("codes") ?: json.optJSONArray("vouchers")).ifEmpty { cleanCodes }
                 } else {
                     created
@@ -1085,6 +1092,7 @@ if (parseError != null || json == null) {
                     MikrotikBatchVoucherResult(
                         createdCodes = allReturned,
                         existingCodes = existing,
+                        collidedCodes = collided,
                         failedCodes = failed,
                         totalForComment = totalForComment,
                         persistedToServer = json.optBoolean("persistedToTicket", false),
@@ -1237,7 +1245,9 @@ if (parseError != null || json == null) {
         routerHostPort: String,
         username: String,
         password: String,
-        apiMode: String
+        apiMode: String,
+        commentFilter: String,
+        proplist: String
     ): MikrotikResult<List<MikrotikHotspotUser>> {
         val trimmedHost = routerHostPort.trim()
         val trimmedUser = username.trim()
@@ -1255,7 +1265,9 @@ if (parseError != null || json == null) {
                 routerHostPort = trimmedHost,
                 username = trimmedUser,
                 password = password,
-                apiMode = apiMode
+                apiMode = apiMode,
+                commentFilter = commentFilter,
+                proplist = proplist
             )
         }
 
@@ -1279,7 +1291,9 @@ if (parseError != null || json == null) {
         routerHostPort: String,
         username: String,
         password: String,
-        apiMode: String
+        apiMode: String,
+        commentFilter: String = "",
+        proplist: String = ""
     ): MikrotikResult<List<MikrotikHotspotUser>> = withContext(Dispatchers.IO) {
         val targetValidationError = validateTargetForMode(routerHostPort, apiMode)
         if (targetValidationError != null) {
@@ -1287,6 +1301,8 @@ if (parseError != null || json == null) {
         }
 
         val parsedHostPort = parseHostAndPort(routerHostPort, DEFAULT_ROUTEROS_API_PORT)
+        val cleanComment = commentFilter.trim()
+        val cleanProplist = proplist.trim()
         val payload = JSONObject().apply {
             if (parsedHostPort != null) {
                 put("host", parsedHostPort.first)
@@ -1298,15 +1314,31 @@ if (parseError != null || json == null) {
             put("username", username)
             put("user", username)
             put("password", password)
+            put("timeoutSec", 20)
+            if (cleanComment.isNotEmpty()) put("comment", cleanComment)
+            if (cleanProplist.isNotEmpty()) put("proplist", cleanProplist)
         }.toString()
 
         val request = buildRelayRequest(
             url = "$relayUrl$RELAY_LIST_USERS_PATH",
             jsonPayload = payload
         )
+        val usersClient = if (cleanComment.isNotEmpty()) {
+            client.newBuilder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .writeTimeout(10, TimeUnit.SECONDS)
+                .build()
+        } else {
+            client.newBuilder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(25, TimeUnit.SECONDS)
+                .writeTimeout(10, TimeUnit.SECONDS)
+                .build()
+        }
 
         return@withContext try {
-            client.newCall(request).execute().use { response ->
+            usersClient.newCall(request).execute().use { response ->
                 val rawBody = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     return@use MikrotikResult.Error(

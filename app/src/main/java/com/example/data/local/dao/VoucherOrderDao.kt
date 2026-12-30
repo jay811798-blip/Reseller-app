@@ -37,7 +37,7 @@ interface VoucherOrderDao {
         SET status = 'PROCESSING',
             mikrotikComment = :mikrotikComment,
             hotspotHeaderName = :hotspotHeaderName
-        WHERE id = :orderId AND status = 'PENDING'
+        WHERE id = :orderId AND status IN ('PENDING', 'PROCESSING')
         """
     )
     suspend fun lockOrderForProcessing(

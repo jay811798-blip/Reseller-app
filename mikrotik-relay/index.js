@@ -3,9 +3,81 @@ const path = require("path");
 const express=require('express'),cors=require('cors'),{RouterOSAPI}=require('node-routeros');
 const app=express();app.use(cors());app.use(express.json());
 app.get('/health',(req,res)=>res.json({ok:true,service:'mikrotik-relay'}));
-async function connRouter({host,port=8728,user,password}){const c=new RouterOSAPI({host,user,password,port:Number(port),timeout:8000});await c.connect();return c;}
-app.post('/test-connection',async(req,res)=>{const{host,port,username,user,password}=req.body||{};const u=username||user;if(!host||!u)return res.status(400).json({ok:false,error:'Missing host/user'});let c;try{c=await connRouter({host,port,user:u,password});const id=await c.write('/system/identity/print');await c.close();res.json({ok:true,identity:id[0]?.name||'Connected'});}catch(e){if(c)try{await c.close();}catch(_){}res.status(502).json({ok:false,error:e.message||'Failed'});}});
-app.post('/generate-voucher',async(req,res)=>{const{host,port,username,user,password,server='all',profile,code,voucherPassword,comment='app-voucher'}=req.body||{};const u=username||user;if(!host||!u||!code)return res.status(400).json({ok:false,error:'Missing fields'});let c;try{c=await connRouter({host,port,user:u,password});const p=[`=server=${server}`,`=name=${code}`,`=password=${voucherPassword||code}`,`=comment=${comment}`];if(profile)p.push(`=profile=${profile}`);await c.write('/ip/hotspot/user/add',p);await c.close();res.json({ok:true,code});}catch(e){if(c)try{await c.close();}catch(_){}res.status(502).json({ok:false,error:e.message||'Failed'});}});
+// node-routeros timeout is in SECONDS (default 10s), NOT milliseconds.
+const DEFAULT_ROS_TIMEOUT_SEC = 15;
+const BATCH_ROS_TIMEOUT_SEC = 20;
+
+const routerMutexes = new Map();
+function withRouterLock(host, port, task) {
+  const key = `${String(host || "").trim().toLowerCase()}:${Number(port) || 8728}`;
+  const prev = routerMutexes.get(key) || Promise.resolve();
+  const next = prev.catch(() => {}).then(task);
+  const cleanup = next.finally(() => {
+    if (routerMutexes.get(key) === cleanup) {
+      routerMutexes.delete(key);
+    }
+  });
+  routerMutexes.set(key, cleanup);
+  return next;
+}
+
+async function closeQuietly(conn) {
+  if (!conn) return;
+  try { await conn.close(); } catch (_) {}
+}
+
+async function connRouter({ host, port = 8728, user, password, timeout = DEFAULT_ROS_TIMEOUT_SEC }) {
+  const rawTimeout = Number(timeout);
+  const timeoutSec = Number.isFinite(rawTimeout)
+    ? Math.max(5, Math.min(60, Math.round(rawTimeout > 1000 ? rawTimeout / 1000 : rawTimeout)))
+    : DEFAULT_ROS_TIMEOUT_SEC;
+  const c = new RouterOSAPI({ host, user, password, port: Number(port), timeout: timeoutSec });
+  await c.connect();
+  return c;
+}
+
+app.post('/test-connection', async (req, res) => {
+  const { host, port, username, user, password } = req.body || {};
+  const u = username || user;
+  if (!host || !u) return res.status(400).json({ ok: false, error: 'Missing host/user' });
+  try {
+    const result = await withRouterLock(host, port || 8728, async () => {
+      let c;
+      try {
+        c = await connRouter({ host, port, user: u, password, timeout: DEFAULT_ROS_TIMEOUT_SEC });
+        const id = await c.write('/system/identity/print');
+        return { ok: true, identity: id[0]?.name || 'Connected' };
+      } finally {
+        await closeQuietly(c);
+      }
+    });
+    res.json(result);
+  } catch (e) {
+    res.status(502).json({ ok: false, error: e.message || 'Failed' });
+  }
+});
+
+app.post('/generate-voucher', async (req, res) => {
+  const { host, port, username, user, password, server = 'all', profile, code, voucherPassword, comment = 'app-voucher' } = req.body || {};
+  const u = username || user;
+  if (!host || !u || !code) return res.status(400).json({ ok: false, error: 'Missing fields' });
+  try {
+    await withRouterLock(host, port || 8728, async () => {
+      let c;
+      try {
+        c = await connRouter({ host, port, user: u, password, timeout: DEFAULT_ROS_TIMEOUT_SEC });
+        const p = [`=server=${server}`, `=name=${code}`, `=password=${voucherPassword || code}`, `=comment=${comment}`];
+        if (profile) p.push(`=profile=${profile}`);
+        await c.write('/ip/hotspot/user/add', p);
+      } finally {
+        await closeQuietly(c);
+      }
+    });
+    res.json({ ok: true, code });
+  } catch (e) {
+    res.status(502).json({ ok: false, error: e.message || 'Failed' });
+  }
+});
 require('./reseller-auth')(app);
 require('./reseller-tickets')(app);
 
@@ -57,7 +129,7 @@ app.post("/api/hotspot/voucher", async (req, res) => {
       tObj.limitUptime ?? tObj["limit-uptime"] ?? tObj.timeLimit ?? tObj.duration ?? tObj.durationText ?? tObj.validityTime ?? tObj.minutes ?? tObj.hours ??
       b.limitUptime ?? b["limit-uptime"] ?? b.timeLimit ?? b.promoLimit ?? b.duration ?? b.durationText ?? b.minutes ?? b.hours ?? "";
     const limitUptime = parseRosLimitUptime(rawPromoLimit);
-    console.log("VOUCHER_KEYS", JSON.stringify({ keys: Object.keys(b), body: b }));
+    // Safe metadata log only — never log passwords or full request bodies.
     let brList = [];
     try { brList = JSON.parse(fs.readFileSync("/opt/mikrotik-relay/barangays.json", "utf8")); } catch (_) {}
     const br = Array.isArray(brList)
@@ -78,26 +150,37 @@ app.post("/api/hotspot/voucher", async (req, res) => {
     if (!host || !user || !code) {
       return res.status(400).json({ ok: false, error: "Missing fields", debug: { hasHost: !!host, hasUser: !!user, hasCode: !!code } });
     }
-    let c;
     try {
-      c = await connRouter({ host, port, user, password });
-      const params = ["=server=" + server, "=name=" + code, "=password=" + voucherPassword, "=comment=" + comment];
-      if (profile) params.push("=profile=" + profile);
+      const startedAt = Date.now();
+      let connectMs = 0;
+      let addMs = 0;
       const fallbackLimit = (() => {
-      if (limitUptime) return limitUptime;
-      const mProf = String(profile || "").match(/(\d+)\s*([wdhms])\b/i);
-      if (mProf) return mProf[1] + mProf[2].toLowerCase();
-      const mCom = String(comment || "").match(/\b(\d+[wdhms])\b/i);
-      if (mCom) return mCom[1].toLowerCase();
-      return "";
-    })();
-    if (fallbackLimit) params.push("=limit-uptime=" + fallbackLimit);
-    console.log("ROS_ADD_USER", JSON.stringify({ code, profile, limitUptime, fallbackLimit, params }));
-      await c.write("/ip/hotspot/user/add", params);
-      await c.close();
+        if (limitUptime) return limitUptime;
+        const mProf = String(profile || "").match(/(\d+)\s*([wdhms])\b/i);
+        if (mProf) return mProf[1] + mProf[2].toLowerCase();
+        const mCom = String(comment || "").match(/\b(\d+[wdhms])\b/i);
+        if (mCom) return mCom[1].toLowerCase();
+        return "";
+      })();
+      await withRouterLock(host, port, async () => {
+        let c;
+        try {
+          const tConn = Date.now();
+          c = await connRouter({ host, port, user, password, timeout: DEFAULT_ROS_TIMEOUT_SEC });
+          connectMs = Date.now() - tConn;
+          const params = ["=server=" + server, "=name=" + code, "=password=" + voucherPassword, "=comment=" + comment];
+          if (profile) params.push("=profile=" + profile);
+          if (fallbackLimit) params.push("=limit-uptime=" + fallbackLimit);
+          const tAdd = Date.now();
+          await c.write("/ip/hotspot/user/add", params);
+          addMs = Date.now() - tAdd;
+        } finally {
+          await closeQuietly(c);
+        }
+      });
+      console.log("ROS_ADD_USER", JSON.stringify({ code, profile, comment, connectMs, addMs, totalMs: Date.now() - startedAt }));
       return res.json({ ok: true, code });
     } catch (e) {
-      if (c) try { await c.close(); } catch (_) {}
       return res.status(502).json({ ok: false, error: e.message || "Router failed" });
     }
   } catch (err) {
@@ -107,28 +190,71 @@ app.post("/api/hotspot/voucher", async (req, res) => {
 });
 
 app.post("/api/hotspot/users", async (req, res) => {
+  const startedAt = Date.now();
   try {
     const b = req.body || {};
-    let brList = [];
-    try { brList = JSON.parse(fs.readFileSync(BARANGAYS_FILE, "utf8")); } catch (_) {}
-    const br = Array.isArray(brList)
-      ? (brList.find(x => [x.id, x.code, x.name, x.slug, x.host, x.routerHost].filter(Boolean).includes(b.barangayId || b.barangay || b.routerId || b.host || b.routerHost)) || {})
-      : {};
-    const rawHp = String(b.routerHostPort || b.hostPort || br.remoteHostPort || "");
-    const [hpHost, hpPort] = rawHp.includes(":") ? rawHp.split(":") : [rawHp, ""];
-    const host = b.host || b.routerHost || b.routerIp || b.ip || hpHost || br.host || br.routerHost || br.ip || br.routerIp || "";
-    const port = Number(b.port || b.routerPort || hpPort || br.port || br.routerPort || 8728);
-    const user = b.username || b.user || b.apiUser || br.apiUsername || br.username || br.user || br.apiUser || "";
-    const password = b.password || b.apiPassword || br.apiPassword || br.password || "";
-    if (!host || !user) {
+    const cfg = resolveRouterConfig(b);
+    if (!cfg.host || !cfg.user) {
       return res.status(400).json({ ok: false, error: "Missing host/user" });
     }
-    let c;
+    const commentFilter = String(b.comment || b.mikrotikComment || "").trim();
+    const namesFilter = Array.isArray(b.names)
+      ? b.names.map(x => String(x || "").trim()).filter(Boolean)
+      : (String(b.name || "").trim() ? [String(b.name).trim()] : []);
+    const requestedProplist = String(b.proplist || "").trim();
+    const safeProplist = requestedProplist && /^[a-z0-9,._-]+$/i.test(requestedProplist)
+      ? requestedProplist
+      : (commentFilter || namesFilter.length > 0
+          ? ".id,name,comment,profile,uptime,limit-uptime,disabled"
+          : ".id,name,uptime,limit-uptime,profile,comment,disabled");
+    const timeoutSec = Number(b.timeoutSec || b.timeout || BATCH_ROS_TIMEOUT_SEC);
+
+    let connectMs = 0;
+    let checkMs = 0;
     try {
-      c = await connRouter({ host, port, user, password });
-      const rows = await c.write("/ip/hotspot/user/print");
-      await c.close();
-      const users = (Array.isArray(rows) ? rows : []).map(u => ({
+      const rows = await withRouterLock(cfg.host, cfg.port, async () => {
+        let c;
+        try {
+          const tConn = Date.now();
+          c = await connRouter({ host: cfg.host, port: cfg.port, user: cfg.user, password: cfg.password, timeout: timeoutSec });
+          connectMs = Date.now() - tConn;
+          const tCheck = Date.now();
+          let out = [];
+          if (commentFilter) {
+            const found = await c.write("/ip/hotspot/user/print", [
+              `?comment=${commentFilter}`,
+              `=.proplist=${safeProplist}`
+            ]);
+            out = Array.isArray(found) ? found : [];
+          } else if (namesFilter.length > 0) {
+            const seen = new Set();
+            for (const name of namesFilter) {
+              const found = await c.write("/ip/hotspot/user/print", [
+                `?name=${name}`,
+                `=.proplist=${safeProplist}`
+              ]);
+              for (const row of (Array.isArray(found) ? found : [])) {
+                const key = String(row.name || "").trim();
+                if (!key || seen.has(key)) continue;
+                seen.add(key);
+                out.push(row);
+              }
+            }
+          } else {
+            // Unfiltered fetch is only for explicit usage sync and uses a restricted proplist to shrink payload.
+            const found = await c.write("/ip/hotspot/user/print", [
+              `=.proplist=${safeProplist}`
+            ]);
+            out = Array.isArray(found) ? found : [];
+          }
+          checkMs = Date.now() - tCheck;
+          return out;
+        } finally {
+          await closeQuietly(c);
+        }
+      });
+      const users = rows.map(u => ({
+        id: u[".id"] || "",
         name: u.name || "",
         uptime: u.uptime || "0s",
         limitUptime: u["limit-uptime"] || "",
@@ -136,9 +262,18 @@ app.post("/api/hotspot/users", async (req, res) => {
         comment: u.comment || "",
         disabled: u.disabled === "true" || u.disabled === true
       }));
+      console.log("HOTSPOT_USERS_TIMING", JSON.stringify({
+        host: cfg.host,
+        filtered: Boolean(commentFilter || namesFilter.length > 0),
+        comment: commentFilter || undefined,
+        namesCount: namesFilter.length || undefined,
+        returned: users.length,
+        connectMs,
+        checkMs,
+        totalMs: Date.now() - startedAt
+      }));
       return res.json({ ok: true, users });
     } catch (e) {
-      if (c) try { await c.close(); } catch (_) {}
       return res.status(502).json({ ok: false, error: e.message || "Router offline or timed out" });
     }
   } catch (err) {
@@ -163,7 +298,8 @@ const loadTicketsSafe = () => {
 const saveTicketsAtomic = (state) => {
   const payload = state.container ? { ...state.container, tickets: state.list } : state.list;
   const tmpFile = `${TICKETS_FILE}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmpFile, JSON.stringify(payload, null, 2));
+  // Compact JSON reduces tickets.json size and synchronous event-loop serialization cost.
+  fs.writeFileSync(tmpFile, JSON.stringify(payload));
   fs.renameSync(tmpFile, TICKETS_FILE);
 };
 
@@ -263,7 +399,9 @@ const mergeTicketVoucherProgress = ({
     mergedCodes.length
   );
   const remainingQty = Math.max(0, reqQty - mergedCodes.length);
-  const alreadyFinal = ["APPROVED", "COMPLETED", "PAID", "REJECTED"].includes(String(ticket.status || "").toUpperCase());
+  const currentStatusUpper = String(ticket.status || "").toUpperCase();
+  const alreadyFinal = ["APPROVED", "COMPLETED", "PAID", "REJECTED"].includes(currentStatusUpper);
+  // Never downgrade APPROVED/final or revert PROCESSING back to PENDING on progress/timeout updates.
   const nextStatus = alreadyFinal
     ? ticket.status
     : (markApprovedWhenComplete && reqQty > 0 && mergedCodes.length >= reqQty ? "APPROVED" : "PROCESSING");
@@ -307,12 +445,18 @@ const resolveRouterConfig = (b) => {
   };
 };
 
-// Idempotent batch generation endpoint (chunks of up to 25, single RouterOS connection per chunk, atomic tickets.json persistence)
+// Idempotent batch generation endpoint:
+// - Filtered ?comment=<comment> / ?name=<code> queries with =.proplist=.id,name,comment (NEVER dumps all 3,000+ users)
+// - Single persistent RouterOSAPI connection per batch guarded by a per-router mutex
+// - Single retry layer (relay only) with reconnect only on broken socket
+// - Compact atomic tickets.json persistence & per-step timing logs (no passwords/bodies logged)
 app.post("/api/generate-vouchers-batch", async (req, res) => {
+  const startedAt = Date.now();
   const b = req.body || {};
   const cfg = resolveRouterConfig(b);
   const profile = String(b.profile || b.profileName || "").trim();
   const comment = String(b.comment || b.mikrotikComment || "app-voucher").trim();
+  const timeoutSec = Number(b.timeoutSec || b.timeout || BATCH_ROS_TIMEOUT_SEC);
   const limitUptime = parseRosLimitUptime(b.limitUptime ?? b["limit-uptime"] ?? "");
   const fallbackLimit = (() => {
     if (limitUptime) return limitUptime;
@@ -326,16 +470,18 @@ app.post("/api/generate-vouchers-batch", async (req, res) => {
   if (!cfg.host || !cfg.user || codes.length === 0) {
     return res.status(400).json({ ok: false, error: "Missing host, user, or codes array" });
   }
-  const chunkLimit = 25;
-  const subChunks = [];
-  for (let i = 0; i < codes.length; i += chunkLimit) {
-    subChunks.push(codes.slice(i, i + chunkLimit));
-  }
 
   const createdCodes = [];
   const existingCodes = [];
+  const collidedCodes = [];
   const failedCodes = [];
-  let totalForComment = null;
+  let totalForComment = 0;
+  let connectMs = 0;
+  let checkMs = 0;
+  let addLoopMs = 0;
+  let persistMs = 0;
+  let retriesUsed = 0;
+  let lastError = null;
 
   const isTransient = (err) => {
     const msg = String((err && err.message) || err || "").toLowerCase();
@@ -343,144 +489,273 @@ app.post("/api/generate-vouchers-batch", async (req, res) => {
       msg.includes("econnreset") || msg.includes("epipe") || msg.includes("closed");
   };
 
-  for (let chunkIdx = 0; chunkIdx < subChunks.length; chunkIdx++) {
-    const chunk = subChunks[chunkIdx];
-    let pending = [...chunk];
-    let lastError = null;
+  const queryExistingForComment = async (conn) => {
+    const tCheck = Date.now();
+    const rows = await conn.write("/ip/hotspot/user/print", [
+      `?comment=${comment}`,
+      "=.proplist=.id,name,comment"
+    ]);
+    checkMs += Date.now() - tCheck;
+    const list = Array.isArray(rows) ? rows : [];
+    const nameSet = new Set();
+    for (const r of list) {
+      const n = String(r.name || "").trim();
+      if (n) nameSet.add(n);
+    }
+    return nameSet;
+  };
 
-    for (let attempt = 0; attempt <= 2 && pending.length > 0; attempt++) {
-      let c;
-      try {
-        c = await connRouter(cfg);
-        const rows = await c.write("/ip/hotspot/user/print");
-        const allUsers = Array.isArray(rows) ? rows : [];
-        const existingNames = new Set(allUsers.map(u => String(u.name || "").trim()).filter(Boolean));
-        totalForComment = allUsers.filter(u => String(u.comment || "").trim() === comment).length;
+  const queryOwnerCommentByName = async (conn, code) => {
+    const tCheck = Date.now();
+    const rows = await conn.write("/ip/hotspot/user/print", [
+      `?name=${code}`,
+      "=.proplist=.id,name,comment"
+    ]);
+    checkMs += Date.now() - tCheck;
+    const list = Array.isArray(rows) ? rows : [];
+    if (list.length === 0) return null;
+    return String(list[0].comment || "").trim();
+  };
 
-        const nextPending = [];
-        for (const code of pending) {
-          if (existingNames.has(code)) {
-            if (!existingCodes.includes(code) && !createdCodes.includes(code)) {
-              existingCodes.push(code);
-            }
-            continue;
+  const persistProgressNow = () => {
+    const tPersist = Date.now();
+    const confirmed = normalizeCodeList([...existingCodes, ...createdCodes]);
+    const persisted = mergeTicketVoucherProgress({
+      ticketId: b.ticketId,
+      orderId: b.orderId,
+      comment,
+      newCodes: confirmed,
+      requestedQty: b.requestedQty,
+      promo: b.promo,
+      unitPrice: b.unitPrice,
+      profile,
+      markApprovedWhenComplete: false
+    });
+    persistMs += Date.now() - tPersist;
+    return persisted;
+  };
+
+  // Mark order PROCESSING and attach comment immediately before writing to MikroTik.
+  if (b.ticketId || b.orderId) {
+    const tPersist = Date.now();
+    mergeTicketVoucherProgress({
+      ticketId: b.ticketId,
+      orderId: b.orderId,
+      comment,
+      newCodes: [],
+      requestedQty: b.requestedQty,
+      promo: b.promo,
+      unitPrice: b.unitPrice,
+      profile,
+      markApprovedWhenComplete: false
+    });
+    persistMs += Date.now() - tPersist;
+  }
+
+  let pending = [...codes];
+
+  await withRouterLock(cfg.host, cfg.port, async () => {
+    let conn = null;
+    let existingForComment = new Set();
+    const maxAttempts = 3; // 1 initial + up to 2 retries on broken socket (single retry layer)
+
+    try {
+      for (let attempt = 0; attempt < maxAttempts && pending.length > 0; attempt++) {
+        if (attempt > 0) {
+          retriesUsed++;
+          await sleepMs(1000 * attempt);
+        }
+        try {
+          if (!conn) {
+            const tConn = Date.now();
+            conn = await connRouter({
+              host: cfg.host,
+              port: cfg.port,
+              user: cfg.user,
+              password: cfg.password,
+              timeout: timeoutSec
+            });
+            connectMs += Date.now() - tConn;
+            existingForComment = await queryExistingForComment(conn);
+            totalForComment = existingForComment.size;
           }
-          const params = [
-            `=server=${cfg.server}`,
-            `=name=${code}`,
-            `=password=${code}`,
-            `=comment=${comment}`
-          ];
-          if (profile) params.push(`=profile=${profile}`);
-          if (fallbackLimit) params.push(`=limit-uptime=${fallbackLimit}`);
-          try {
-            await c.write("/ip/hotspot/user/add", params);
-            createdCodes.push(code);
-            existingNames.add(code);
-            totalForComment = (totalForComment || 0) + 1;
-          } catch (addErr) {
-            const addMsg = String((addErr && addErr.message) || addErr || "").toLowerCase();
-            if (addMsg.includes("already have user") || addMsg.includes("already exists")) {
-              if (!existingCodes.includes(code) && !createdCodes.includes(code)) existingCodes.push(code);
-            } else if (isTransient(addErr)) {
-              lastError = addErr;
+
+          const tAddStart = Date.now();
+          const nextPending = [];
+          let socketBroken = false;
+
+          for (let i = 0; i < pending.length; i++) {
+            const code = pending[i];
+            if (existingForComment.has(code)) {
+              if (!existingCodes.includes(code) && !createdCodes.includes(code)) {
+                existingCodes.push(code);
+              }
+              continue;
+            }
+            if (socketBroken) {
               nextPending.push(code);
-            } else {
-              lastError = addErr;
-              failedCodes.push(code);
+              continue;
+            }
+            const params = [
+              `=server=${cfg.server}`,
+              `=name=${code}`,
+              `=password=${code}`,
+              `=comment=${comment}`
+            ];
+            if (profile) params.push(`=profile=${profile}`);
+            if (fallbackLimit) params.push(`=limit-uptime=${fallbackLimit}`);
+            try {
+              await conn.write("/ip/hotspot/user/add", params);
+              createdCodes.push(code);
+              existingForComment.add(code);
+              totalForComment = existingForComment.size;
+            } catch (addErr) {
+              const addMsg = String((addErr && addErr.message) || addErr || "").toLowerCase();
+              if (addMsg.includes("already have user") || addMsg.includes("already exists")) {
+                let ownerComment = null;
+                try {
+                  ownerComment = await queryOwnerCommentByName(conn, code);
+                } catch (lookupErr) {
+                  if (isTransient(lookupErr)) {
+                    lastError = lookupErr;
+                    nextPending.push(code);
+                    socketBroken = true;
+                    continue;
+                  }
+                }
+                if (ownerComment !== null && ownerComment.toLowerCase() === comment.toLowerCase()) {
+                  if (!existingCodes.includes(code) && !createdCodes.includes(code)) existingCodes.push(code);
+                  existingForComment.add(code);
+                  totalForComment = existingForComment.size;
+                } else {
+                  collidedCodes.push(code);
+                }
+              } else if (isTransient(addErr)) {
+                lastError = addErr;
+                nextPending.push(code);
+                socketBroken = true;
+              } else {
+                lastError = addErr;
+                failedCodes.push(code);
+              }
             }
           }
-        }
-        try { await c.close(); } catch (_) {}
-        pending = nextPending;
-        if (pending.length > 0 && attempt < 2) {
-          await sleepMs(1000 * (attempt + 1));
-        }
-      } catch (connErr) {
-        if (c) try { await c.close(); } catch (_) {}
-        lastError = connErr;
-        if (attempt < 2 && isTransient(connErr)) {
-          await sleepMs(1000 * (attempt + 1));
-          continue;
-        }
-        break;
-      }
-    }
+          addLoopMs += Date.now() - tAddStart;
 
-    if (pending.length > 0) {
-      for (const code of pending) {
-        if (!failedCodes.includes(code)) failedCodes.push(code);
+          pending = nextPending;
+          if (socketBroken) {
+            await closeQuietly(conn);
+            conn = null;
+          }
+        } catch (connErr) {
+          await closeQuietly(conn);
+          conn = null;
+          lastError = connErr;
+          if (!isTransient(connErr)) break;
+        }
       }
-      const persisted = mergeTicketVoucherProgress({
-        ticketId: b.ticketId,
-        orderId: b.orderId,
-        comment,
-        newCodes: [...existingCodes, ...createdCodes],
-        requestedQty: b.requestedQty,
-        promo: b.promo,
-        unitPrice: b.unitPrice,
-        profile,
-        markApprovedWhenComplete: false
-      });
-      return res.status(502).json({
-        ok: false,
-        error: (lastError && lastError.message) || "Router batch error",
-        createdCodes,
-        existingCodes,
-        failedCodes,
-        totalForComment,
-        persistedToTicket: persisted.persisted,
-        status: persisted.status
-      });
+    } finally {
+      await closeQuietly(conn);
     }
+  });
 
-    if (chunkIdx < subChunks.length - 1) {
-      await sleepMs(1200);
+  if (pending.length > 0) {
+    for (const code of pending) {
+      if (!failedCodes.includes(code) && !collidedCodes.includes(code)) failedCodes.push(code);
     }
   }
 
-  const persisted = mergeTicketVoucherProgress({
-    ticketId: b.ticketId,
-    orderId: b.orderId,
+  const persisted = persistProgressNow();
+  const totalMs = Date.now() - startedAt;
+
+  console.log("BATCH_TIMING", JSON.stringify({
+    ticketId: b.ticketId || "",
+    orderId: b.orderId || 0,
     comment,
-    newCodes: [...existingCodes, ...createdCodes],
-    requestedQty: b.requestedQty,
-    promo: b.promo,
-    unitPrice: b.unitPrice,
-    profile,
-    markApprovedWhenComplete: false
-  });
+    requested: codes.length,
+    created: createdCodes.length,
+    existing: existingCodes.length,
+    collided: collidedCodes.length,
+    failed: failedCodes.length,
+    retriesUsed,
+    connectMs,
+    checkMs,
+    addLoopMs,
+    persistMs,
+    totalMs
+  }));
+
+  if (failedCodes.length > 0 && pending.length > 0) {
+    return res.status(502).json({
+      ok: false,
+      error: (lastError && lastError.message) || "Router batch error",
+      createdCodes,
+      existingCodes,
+      collidedCodes,
+      failedCodes,
+      totalForComment,
+      persistedToTicket: persisted.persisted,
+      status: persisted.status,
+      timings: { connectMs, checkMs, addLoopMs, persistMs, totalMs, retriesUsed }
+    });
+  }
 
   return res.json({
     ok: failedCodes.length === 0,
     createdCodes,
     existingCodes,
+    collidedCodes,
     failedCodes,
     totalForComment,
     persistedToTicket: persisted.persisted,
-    status: persisted.status
+    status: persisted.status,
+    timings: { connectMs, checkMs, addLoopMs, persistMs, totalMs, retriesUsed }
   });
 });
 
 app.post("/api/tickets/:id/progress", (req, res) => {
+  const startedAt = Date.now();
   const b = req.body || {};
+  // Prefer delta-only arrays (deltaCodes / newCodes); fall back to vouchers / generatedCodes / codes.
+  const incomingCodes = (b.deltaCodes !== undefined || b.newCodes !== undefined)
+    ? (b.deltaCodes ?? b.newCodes)
+    : (b.vouchers || b.generatedCodes || b.codes);
+  const incomingDetails = (b.deltaVoucherDetails !== undefined)
+    ? b.deltaVoucherDetails
+    : b.voucherDetails;
   const persisted = mergeTicketVoucherProgress({
     ticketId: req.params.id,
     orderId: b.orderId,
     comment: b.mikrotikComment || b.comment,
-    newCodes: b.vouchers || b.generatedCodes || b.codes,
+    newCodes: incomingCodes,
     requestedQty: b.qty || b.quantity || b.requestedQty,
     promo: b.promoName || b.promoTitle || b.promo,
     unitPrice: b.unitPrice,
     profile: b.profile || b.mikrotikProfile,
     batchItemsJson: b.batchItemsJson,
-    voucherDetails: b.voucherDetails,
+    voucherDetails: incomingDetails,
     markApprovedWhenComplete: false
   });
+  const persistMs = Date.now() - startedAt;
   if (!persisted.persisted) {
     return res.status(404).json({ ok: false, error: "Ticket not found or tickets.json unavailable" });
   }
-  return res.json({ ok: true, status: persisted.status, ticket: persisted.ticket });
+  console.log("PROGRESS_TIMING", JSON.stringify({
+    ticketId: req.params.id,
+    orderId: b.orderId || 0,
+    deltaCount: normalizeCodeList(incomingCodes).length,
+    generatedCount: persisted.ticket.generatedCount || 0,
+    remainingQty: persisted.ticket.remainingQty || 0,
+    status: persisted.status,
+    persistMs
+  }));
+  return res.json({
+    ok: true,
+    status: persisted.status,
+    generatedCount: persisted.ticket.generatedCount || 0,
+    remainingQty: persisted.ticket.remainingQty || 0,
+    ticket: persisted.ticket
+  });
 });
 
 app.get("/api/barangays", (req, res) => {

@@ -1041,7 +1041,7 @@ private fun AdminOrdersTab(
             }
         } else {
             items(pendingOrders, key = { it.id }) { order ->
-                val isProcessing = order.status == VoucherOrderEntity.STATUS_PROCESSING || order.id in approvingOrderIds
+                val isProcessing = order.id in approvingOrderIds
                 AdminOrderCard(
                     order = order,
                     dateLabel = dateFormatter.format(Date(order.createdAt)),
@@ -1065,8 +1065,9 @@ private fun AdminOrderCard(
     onRejectClick: () -> Unit
 ) {
     val isPending = order.status == VoucherOrderEntity.STATUS_PENDING
+    val isResumableProcessing = order.status == VoucherOrderEntity.STATUS_PROCESSING && !isProcessing
     val isRejected = order.status == VoucherOrderEntity.STATUS_REJECTED
-    val isPendingOrProcessing = isPending || isProcessing
+    val isPendingOrProcessing = isPending || isResumableProcessing || isProcessing
     val generatedCount = remember(order.id, order.batchItemsJson, order.generatedCodes) {
         order.generatedCount()
     }
@@ -1330,7 +1331,7 @@ private fun AdminOrderCard(
                         color = PendingOrangeContent,
                         fontWeight = FontWeight.Medium
                     )
-                } else if (isPending && generatedCount > 0 && remainingCount > 0) {
+                } else if ((isPending || isResumableProcessing) && generatedCount > 0 && remainingCount > 0) {
                     Text(
                         text = "Generated $generatedCount/${order.quantity} — Retry will generate only the remaining $remainingCount.",
                         style = MaterialTheme.typography.bodySmall,

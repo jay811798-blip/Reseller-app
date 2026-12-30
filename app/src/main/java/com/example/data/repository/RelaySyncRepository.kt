@@ -384,22 +384,18 @@ class RelaySyncRepository(
 
     suspend fun pushOrderProgressToServer(
         order: VoucherOrderEntity,
-        remainingQty: Int
+        remainingQty: Int,
+        deltaCodes: List<String>? = null,
+        statusOverride: String? = null
     ): Boolean = withContext(Dispatchers.IO) {
         val synced = if (order.remoteId.isBlank()) pushOrderToServer(order) else order
         val targetId = synced.remoteId.ifBlank { return@withContext false }
         val summary = buildOrderSummaryFields(synced)
-        val arr = JSONArray()
-        synced.codesList().forEach { arr.put(it) }
-        val voucherDetailsArr = buildVoucherDetailsArray(synced, summary, forApproval = true)
+        val cleanDelta = deltaCodes?.map { it.trim() }?.filter { it.isNotEmpty() }?.distinct()
         val payload = JSONObject()
             .put("orderId", synced.id)
-            .put("vouchers", arr)
-            .put("voucherDetails", voucherDetailsArr)
-            .put("generatedCodes", synced.generatedCodes)
             .put("generatedCount", synced.codesList().distinct().size)
             .put("remainingQty", remainingQty.coerceAtLeast(0))
-            .put("batchItemsJson", synced.batchItemsJson)
             .put("qty", summary.qty)
             .put("quantity", summary.qty)
             .put("amount", summary.amount)
@@ -410,9 +406,52 @@ class RelaySyncRepository(
             .put("profile", summary.profile)
             .put("mikrotikComment", synced.mikrotikComment)
             .put("hotspotHeaderName", synced.hotspotHeaderName)
-            .put("status", if (remainingQty > 0) VoucherOrderEntity.STATUS_PROCESSING else synced.status)
+            .put(
+                "status",
+                statusOverride ?: if (remainingQty > 0) VoucherOrderEntity.STATUS_PROCESSING else synced.status
+            )
+
+        if (cleanDelta != null) {
+            // Delta-only payload: send only newly confirmed codes & matching voucherDetails.
+            val deltaSet = cleanDelta.toSet()
+            val deltaArr = JSONArray().apply { cleanDelta.forEach { put(it) } }
+            val deltaDetailsArr = JSONArray()
+            val seenDetailCodes = mutableSetOf<String>()
+            synced.stubEntries().forEach { entry ->
+                val code = entry.code.trim()
+                if (code !in deltaSet || !seenDetailCodes.add(code)) return@forEach
+                val price = if (entry.unitPrice.isFinite() && entry.unitPrice > 0.0) entry.unitPrice else summary.unitPrice
+                val promo = VoucherOrderEntity.normalizePesoText(entry.promoTitle).trim()
+                    .takeUnless { it.isBlank() || it.equals("Ticket Promo", ignoreCase = true) }
+                    ?: summary.promoName
+                val profile = entry.mikrotikProfile.trim()
+                    .takeUnless { it.isBlank() || (it == "default" && summary.profile.isNotBlank() && summary.profile != "default") }
+                    ?: summary.profile
+                deltaDetailsArr.put(
+                    JSONObject()
+                        .put("code", code)
+                        .put("price", price)
+                        .put("promo", promo)
+                        .put("profile", profile)
+                )
+            }
+            payload
+                .put("deltaCodes", deltaArr)
+                .put("deltaVoucherDetails", deltaDetailsArr)
+        } else {
+            val arr = JSONArray()
+            synced.codesList().forEach { arr.put(it) }
+            val voucherDetailsArr = buildVoucherDetailsArray(synced, summary, forApproval = true)
+            payload
+                .put("vouchers", arr)
+                .put("voucherDetails", voucherDetailsArr)
+                .put("generatedCodes", synced.generatedCodes)
+                .put("batchItemsJson", synced.batchItemsJson)
+        }
+
         val encoded = URLEncoder.encode(targetId, "UTF-8")
-        val resp = httpRequest("POST", "/api/tickets/$encoded/progress", payload) ?: return@withContext false
+        val resp = httpRequest("POST", "/api/tickets/$encoded/progress", payload, readTimeoutMs = 15_000)
+            ?: return@withContext false
         if (resp.first !in 200..299) return@withContext false
         runCatching {
             val json = JSONObject(resp.second)
@@ -448,7 +487,8 @@ class RelaySyncRepository(
             .put("proofUrl", resolveImageUrl(synced.receiptImagePath, baseUrl).orEmpty())
             .put("approvedBy", "admin")
         val encoded = URLEncoder.encode(targetId, "UTF-8")
-        val resp = httpRequest("POST", "/api/tickets/$encoded/approve", payload) ?: return@withContext false
+        val resp = httpRequest("POST", "/api/tickets/$encoded/approve", payload, readTimeoutMs = 15_000)
+            ?: return@withContext false
         if (resp.first !in 200..299) return@withContext false
         runCatching {
             val json = JSONObject(resp.second)
